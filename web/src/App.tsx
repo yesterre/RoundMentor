@@ -67,9 +67,13 @@ const uid = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const AUTH_TOKEN_KEY = "ai-mock-auth-token";
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000] as const;
 
+function streamFollowUpMeta(questionIndex: number, followUpNumber: number) {
+  return `Follow-up for question ${questionIndex} #${followUpNumber}`;
+}
+
 function streamMessageMeta(payload: Extract<ServerMessage, { type: "stream_chunk" }>) {
   return payload.kind === "follow_up"
-    ? `Follow-up for question ${payload.question_index} #${payload.follow_up_number ?? 1}`
+    ? streamFollowUpMeta(payload.question_index, payload.follow_up_number ?? 1)
     : `Question ${payload.question_index}/${payload.total_questions} · ${difficultyName(
         payload.difficulty,
       )}`;
@@ -614,15 +618,33 @@ export function App() {
         followUpNumber: payload.follow_up_number,
       });
       setStatus("面试官正在追问，请继续补充回答。");
-      setMessages((items) =>
-        appendInterviewerMessage(items, {
-          id: uid(),
-          role: "interviewer",
-          content: payload.content,
-          streaming: false,
-          meta: `第 ${payload.question_index} 题追问 · 第 ${payload.follow_up_number} 次`,
-        }),
-      );
+      const streamMeta = streamFollowUpMeta(payload.question_index, payload.follow_up_number);
+      const meta = `第 ${payload.question_index} 题追问 · 第 ${payload.follow_up_number} 次`;
+      const nextItem: ChatItem = {
+        id: uid(),
+        role: "interviewer",
+        content: payload.content,
+        streaming: false,
+        meta,
+      };
+      setMessages((items) => {
+        for (let index = items.length - 1; index >= 0; index -= 1) {
+          const item = items[index];
+          if (item.role === "candidate") break;
+          if (item.role !== "interviewer" || (item.meta !== streamMeta && item.meta !== meta)) {
+            continue;
+          }
+
+          const updatedItems = [...items];
+          updatedItems[index] = {
+            ...nextItem,
+            id: item.id,
+            content: nextItem.content || item.content,
+          };
+          return updatedItems;
+        }
+        return [...items, nextItem];
+      });
       return;
     }
 
