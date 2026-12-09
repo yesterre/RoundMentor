@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app.agents import interviewer
+from app.api import interview_ws
+from app.models.interview import AnswerAssessment
 from app.models.question import QuestionItem
+from app.services import session_manager
 from app.services.session_manager import SessionManager
 from app.streaming import (
     SessionEventBus,
@@ -20,16 +24,18 @@ class FakeStreamingLLM:
         self.chunks = chunks or []
         self.stream_error = stream_error
         self.chat_calls = 0
+        self.stream_calls = 0
 
     async def chat(self, **_kwargs) -> str:
         self.chat_calls += 1
         return "fallback question"
 
     async def chat_stream(self, **_kwargs):
-        if self.stream_error:
-            raise self.stream_error
+        self.stream_calls += 1
         for chunk in self.chunks:
             yield chunk
+        if self.stream_error:
+            raise self.stream_error
 
 
 def _state() -> dict:
@@ -50,40 +56,81 @@ def _state() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_ask_question_streams_chunks_and_returns_complete_state(monkeypatch):
+@pytest.mark.parametrize(
+    ("mode", "analyze_node", "plan_node"),
+    [
+        ("practice", "analyze_jd", "plan_questions"),
+        ("professional", "parallel_analyze", "plan_questions_with_resume"),
+    ],
+)
+async def test_interview_sends_only_complete_turns(monkeypatch, mode, analyze_node, plan_node):
     llm = FakeStreamingLLM(["第一段", "第二段"])
-    events: list[dict] = []
+    state = _state()
+    first_question = state["question_plan"][0]
+    state["question_plan"].append(first_question.model_copy(update={"id": 2}))
+    state["interview_mode"] = mode
+    session_id = f"complete-turns-{mode}"
+    config = {"configurable": {"thread_id": session_id}}
+    websocket = AsyncMock()
+    tracker = {"forwarded_end": False}
+
+    async def analyze(_state):
+        return {}
+
+    async def plan(_state):
+        await emit_status_event("planning_questions", "正在规划问题。")
+        return {}
+
+    async def assess(current_state):
+        return {
+            "assessments": [
+                AnswerAssessment(
+                    question_id=1,
+                    score=7,
+                    should_follow_up=current_state["follow_up_count"] == 0,
+                )
+            ]
+        }
 
     async def sink(event: dict) -> None:
-        events.append(event)
+        await interview_ws._forward_session_event(websocket, session_id, tracker, {"event": event})
 
     monkeypatch.setattr(interviewer, "get_llm_client", lambda: llm)
+    monkeypatch.setattr(session_manager, analyze_node, analyze)
+    monkeypatch.setattr(session_manager, plan_node, plan)
+    monkeypatch.setattr(session_manager, "assess_answer", assess)
+    graph = SessionManager()._get_graph(mode)
     token = set_stream_sink(sink)
     try:
-        result = await interviewer.ask_question(_state())
+        result = await graph.ainvoke(state, config)
+        assert await interview_ws._send_current_turn(websocket, result)
+        for _ in range(2):
+            await graph.aupdate_state(config, {"current_candidate_answer": "这是我的回答。"})
+            result = await graph.ainvoke(None, config)
+            assert await interview_ws._send_current_turn(websocket, result)
     finally:
         reset_stream_sink(token)
 
-    assert [event["event"] for event in events] == ["start", "delta", "delta", "end"]
-    assert "".join(event["chunk"] for event in events if event["event"] == "delta") == "第一段第二段"
-    assert events[-1]["content"] == "第一段第二段"
-    assert all(event["question_index"] == 1 for event in events)
-    assert all(event["total_questions"] == 1 for event in events)
-    assert all(event["skill_tags"] == ["Python", "LangGraph"] for event in events)
-    assert all(event["difficulty"] == "medium" for event in events)
-    assert result["conversation_history"][0].content == "第一段第二段"
+    assert not tracker["forwarded_end"]
+    status, first, follow_up, second = [call.args[0] for call in websocket.send_json.await_args_list]
+    assert (status["type"], status["stage"]) == ("status", "planning_questions")
+    assert (first["type"], first["question_index"]) == ("question", 1)
+    assert (follow_up["type"], follow_up["question_index"], follow_up["follow_up_number"]) == (
+        "follow_up", 1, 1,
+    )
+    assert (second["type"], second["question_index"]) == ("question", 2)
+    assert [message["content"] for message in (first, follow_up, second)] == ["第一段第二段"] * 3
+    assert [message.content for message in result["conversation_history"]] == ["第一段第二段"] * 3
+    assert llm.stream_calls == 3
     assert llm.chat_calls == 0
 
 
 @pytest.mark.asyncio
-async def test_streaming_falls_back_to_chat_before_first_chunk(monkeypatch):
-    llm = FakeStreamingLLM(stream_error=RuntimeError("provider streaming unavailable"))
-    events: list[dict] = []
-
-    async def sink(event: dict) -> None:
-        events.append(event)
-
+@pytest.mark.parametrize("stream_error", [RuntimeError("provider streaming unavailable"), None])
+async def test_streaming_falls_back_to_chat_without_chunks(monkeypatch, stream_error):
+    llm = FakeStreamingLLM(stream_error=stream_error)
     monkeypatch.setattr(interviewer, "get_llm_client", lambda: llm)
+    sink = AsyncMock()
     token = set_stream_sink(sink)
     try:
         result = await interviewer.ask_question(_state())
@@ -91,32 +138,37 @@ async def test_streaming_falls_back_to_chat_before_first_chunk(monkeypatch):
         reset_stream_sink(token)
 
     assert result["conversation_history"][0].content == "fallback question"
-    assert [event["event"] for event in events] == ["start", "delta", "end"]
-    assert events[1]["chunk"] == "fallback question"
-    assert events[-1]["done"] is True
+    sink.assert_not_awaited()
+    assert llm.stream_calls == 1
     assert llm.chat_calls == 1
 
 
 @pytest.mark.asyncio
-async def test_streaming_falls_back_to_chat_when_provider_returns_no_text(monkeypatch):
-    llm = FakeStreamingLLM([])
-    events: list[dict] = []
-
-    async def sink(event: dict) -> None:
-        events.append(event)
-
+async def test_streaming_propagates_error_after_partial_output(monkeypatch):
+    llm = FakeStreamingLLM(["第一段"], stream_error=RuntimeError("stream interrupted"))
     monkeypatch.setattr(interviewer, "get_llm_client", lambda: llm)
+    sink = AsyncMock()
     token = set_stream_sink(sink)
     try:
-        result = await interviewer.ask_question(_state())
+        with pytest.raises(RuntimeError, match="stream interrupted"):
+            await interviewer.ask_question(_state())
     finally:
         reset_stream_sink(token)
 
+    sink.assert_not_awaited()
+    assert llm.chat_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_ask_question_without_stream_sink_uses_chat(monkeypatch):
+    llm = FakeStreamingLLM(["第一段", "第二段"])
+    monkeypatch.setattr(interviewer, "get_llm_client", lambda: llm)
+
+    result = await interviewer.ask_question(_state())
+
     assert result["conversation_history"][0].content == "fallback question"
-    assert [event["event"] for event in events] == ["start", "delta", "end"]
-    assert events[1]["chunk"] == "fallback question"
-    assert events[-1]["content"] == "fallback question"
     assert llm.chat_calls == 1
+    assert llm.stream_calls == 0
 
 
 @pytest.mark.asyncio
