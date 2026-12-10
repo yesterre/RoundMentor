@@ -43,16 +43,28 @@ export interface InterviewSessionSummary {
   completed_at?: string | null;
 }
 
-export interface ResumeParseResult {
-  normalized_text?: string;
-  candidate_name?: string;
-  contact?: Record<string, unknown>;
-  skills?: string[];
-  projects?: unknown[];
-  education?: unknown[];
-  work_experience?: unknown[];
-  [key: string]: unknown;
+export interface ResumeParseMetadata {
+  file_name: string;
+  file_type: string;
+  parser: string;
+  page_count: number | null;
+  raw_char_count: number;
+  normalized_char_count: number;
 }
+
+export interface ResumeParseResult {
+  raw_text: string;
+  normalized_text: string;
+  links: { url: string; type: string; source_text: string | null }[];
+  metadata: ResumeParseMetadata;
+  warnings: string[];
+}
+
+export type ResumeUploadOutcome =
+  | { status: "parsed"; result: ResumeParseResult }
+  | { status: "failed"; error: string };
+
+export type AuthMode = "login" | "register";
 
 export interface SkillScore {
   skill_name: string;

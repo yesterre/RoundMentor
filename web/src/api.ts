@@ -12,6 +12,13 @@ export const API_BASE_URL =
 
 export const HEALTH_URL = API_BASE_URL.replace(/\/api$/, "/health");
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number | null) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 function absoluteApiBase(): string {
   if (/^https?:\/\//i.test(API_BASE_URL)) {
     return API_BASE_URL;
@@ -26,18 +33,49 @@ export function websocketUrl(sessionId: string, token?: string): string {
   return `${wsBase}/ws/interview/${sessionId}${suffix}`;
 }
 
-async function parseJson<T>(response: Response): Promise<T> {
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail = payload?.detail ?? payload?.message ?? response.statusText;
-    throw new Error(formatApiError(detail));
+async function request(url: string, options?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, options);
+  } catch {
+    throw new ApiError("网络连接异常，请检查网络后重试。", null);
   }
-  return payload as T;
+}
+
+async function parseJson<T>(response: Response): Promise<T> {
+  const payload: (T & { detail?: unknown; message?: unknown }) | null = await response
+    .json()
+    .catch(() => null);
+  if (!response.ok) {
+    const detail = payload?.detail ?? payload?.message;
+    const fallback =
+      response.status >= 500
+        ? `服务暂时不可用（HTTP ${response.status}），请稍后重试。`
+        : `请求失败（HTTP ${response.status}）。`;
+    const message =
+      response.status === 413
+        ? "上传请求超出服务端大小限制，请选择更小的简历。"
+        : formatApiError(detail) || fallback;
+    throw new ApiError(message, response.status);
+  }
+  if (payload === null) {
+    throw new ApiError("服务返回了无法读取的响应，请稍后重试。", response.status);
+  }
+  return payload;
 }
 
 function formatApiError(detail: unknown): string {
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item: unknown) =>
+        item && typeof item === "object" && "msg" in item && typeof item.msg === "string"
+          ? item.msg
+          : "",
+      )
+      .filter(Boolean)
+      .join("；");
+  }
   if (typeof detail !== "string") {
-    return JSON.stringify(detail);
+    return "";
   }
   const map: Record<string, string> = {
     "Authentication required.": "请先登录后再继续操作。",
@@ -58,7 +96,7 @@ function authHeaders(token: string): Record<string, string> {
 }
 
 export async function checkHealth(): Promise<{ status: string; model?: string; debug?: boolean }> {
-  const response = await fetch(HEALTH_URL);
+  const response = await request(HEALTH_URL);
   return parseJson(response);
 }
 
@@ -67,7 +105,7 @@ export async function register(input: {
   password: string;
   displayName: string;
 }): Promise<AuthTokenResponse> {
-  const response = await fetch(`${API_BASE_URL}/auth/register`, {
+  const response = await request(`${API_BASE_URL}/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -83,7 +121,7 @@ export async function login(input: {
   username: string;
   password: string;
 }): Promise<AuthTokenResponse> {
-  const response = await fetch(`${API_BASE_URL}/auth/login`, {
+  const response = await request(`${API_BASE_URL}/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -95,14 +133,14 @@ export async function login(input: {
 }
 
 export async function getMe(token: string): Promise<UserPublic> {
-  const response = await fetch(`${API_BASE_URL}/auth/me`, {
+  const response = await request(`${API_BASE_URL}/auth/me`, {
     headers: authHeaders(token),
   });
   return parseJson(response);
 }
 
 export async function listInterviewSessions(token: string): Promise<InterviewSessionSummary[]> {
-  const response = await fetch(`${API_BASE_URL}/interview/sessions`, {
+  const response = await request(`${API_BASE_URL}/interview/sessions`, {
     headers: authHeaders(token),
   });
   const payload = await parseJson<{ items: InterviewSessionSummary[] }>(response);
@@ -110,7 +148,7 @@ export async function listInterviewSessions(token: string): Promise<InterviewSes
 }
 
 export async function getInterviewReport(token: string, sessionId: string): Promise<InterviewReport> {
-  const response = await fetch(`${API_BASE_URL}/interview/report/${sessionId}`, {
+  const response = await request(`${API_BASE_URL}/interview/report/${sessionId}`, {
     headers: authHeaders(token),
   });
   return parseJson(response);
@@ -121,7 +159,7 @@ export async function exportInterviewReport(
   sessionId: string,
   format: "markdown" | "pdf" | "html",
 ): Promise<Blob> {
-  const response = await fetch(
+  const response = await request(
     `${API_BASE_URL}/interview/report/${sessionId}/export?format=${encodeURIComponent(format)}`,
     {
       headers: authHeaders(token),
@@ -146,7 +184,7 @@ export async function startInterview(input: {
     form.append("resume_file", input.resumeFile);
     form.append("max_follow_ups", String(input.maxFollowUps));
     form.append("mode", input.mode);
-    const response = await fetch(`${API_BASE_URL}/interview/start-with-resume`, {
+    const response = await request(`${API_BASE_URL}/interview/start-with-resume`, {
       method: "POST",
       headers: authHeaders(input.token),
       body: form,
@@ -154,7 +192,7 @@ export async function startInterview(input: {
     return parseJson(response);
   }
 
-  const response = await fetch(`${API_BASE_URL}/interview/start`, {
+  const response = await request(`${API_BASE_URL}/interview/start`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

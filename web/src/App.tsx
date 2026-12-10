@@ -4,22 +4,18 @@ import {
   Bot,
   CheckCircle2,
   CircleStop,
-  ClipboardList,
   FileText,
   History,
-  KeyRound,
   Loader2,
-  MessageSquareText,
   Play,
   RotateCcw,
   Send,
-  Sparkles,
-  Upload,
   User,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, RefObject } from "react";
 import {
+  ApiError,
   checkHealth,
   exportInterviewReport,
   getInterviewReport,
@@ -32,13 +28,17 @@ import {
 } from "./api";
 import { AppHeader } from "./components/AppHeader";
 import type { ConnectionState, View } from "./components/AppHeader";
+import { AuthPage } from "./pages/AuthPage";
+import { SetupPage } from "./pages/SetupPage";
 import type {
+  AuthMode,
   ChatItem,
   CurrentTurn,
   InterviewMode,
   InterviewReport,
   InterviewSessionSummary,
   ResumeParseResult,
+  ResumeUploadOutcome,
   ServerMessage,
   UserPublic,
 } from "./types";
@@ -57,11 +57,16 @@ const sampleJd = `岗位：AI 应用开发工程师
 - 熟悉 REST API、WebSocket、数据库和基础部署流程；
 - 有 AI 应用项目经验，能解释架构设计、异常处理和效果评估方法。`;
 
-type AuthMode = "login" | "register";
-
 const uid = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const AUTH_TOKEN_KEY = "ai-mock-auth-token";
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000] as const;
+
+function validateResumeFile(file: File | null): string {
+  if (!file) return "";
+  if (!/^.+\.(pdf|png|jpe?g)$/i.test(file.name)) return "简历格式须为 PDF、PNG、JPG 或 JPEG。";
+  if (file.size === 0) return "简历文件为空，请重新选择。";
+  return "";
+}
 
 function streamFollowUpMeta(questionIndex: number, followUpNumber: number) {
   return `Follow-up for question ${questionIndex} #${followUpNumber}`;
@@ -130,6 +135,7 @@ const statusText = (stage: string, fallback: string) => {
 export function App() {
   const [view, setView] = useState<View>("setup");
   const [jdText, setJdText] = useState(sampleJd);
+  const [setupMode, setSetupMode] = useState<InterviewMode>("professional");
   const [mode, setMode] = useState<InterviewMode>("professional");
   const [maxFollowUps, setMaxFollowUps] = useState(2);
   const [authToken, setAuthToken] = useState(() => localStorage.getItem(AUTH_TOKEN_KEY) ?? "");
@@ -139,9 +145,12 @@ export function App() {
   const [authPassword, setAuthPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [authError, setAuthError] = useState("");
+  const [authRecoveryError, setAuthRecoveryError] = useState("");
+  const [authRetry, setAuthRetry] = useState(0);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [resumeFile, setResumeFile] = useState<File | null>(null);
+  const [resumeOutcome, setResumeOutcome] = useState<ResumeUploadOutcome | null>(null);
   const [resume, setResume] = useState<ResumeParseResult | null>(null);
   const [sessionId, setSessionId] = useState("");
   const [historyItems, setHistoryItems] = useState<InterviewSessionSummary[]>([]);
@@ -153,6 +162,7 @@ export function App() {
   const [status, setStatus] = useState("填写 JD，可选上传简历后开始模拟面试。");
   const [stage, setStage] = useState("ready");
   const [error, setError] = useState("");
+  const [setupError, setSetupError] = useState("");
   const [isStarting, setIsStarting] = useState(false);
   const [isAwaitingAnswer, setIsAwaitingAnswer] = useState(false);
   const [connection, setConnection] = useState<ConnectionState>("idle");
@@ -162,6 +172,11 @@ export function App() {
   );
 
   const socketRef = useRef<WebSocket | null>(null);
+  const accountRef = useRef({ token: authToken });
+  const authSubmitRef = useRef<{ token: string } | null>(null);
+  const startPendingRef = useRef(false);
+  const navigationRef = useRef(0);
+  const historyRequestRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const reconnectEnabledRef = useRef(false);
@@ -174,28 +189,33 @@ export function App() {
 
   useEffect(() => {
     let active = true;
+    const account = accountRef.current;
     if (!authToken) {
-      setCurrentUser(null);
       setIsCheckingAuth(false);
       return;
     }
+    if (account.token !== authToken) return;
 
     setIsCheckingAuth(true);
+    setAuthRecoveryError("");
     getMe(authToken)
       .then((user) => {
-        if (active) {
+        if (active && accountRef.current === account) {
           setCurrentUser(user);
         }
       })
-      .catch(() => {
-        if (active) {
-          localStorage.removeItem(AUTH_TOKEN_KEY);
-          setAuthToken("");
-          setCurrentUser(null);
+      .catch((err: unknown) => {
+        if (!active || accountRef.current !== account) return;
+        if (err instanceof ApiError && err.status === 401) {
+          handleLogout();
+          setAuthError(err.message);
+        } else {
+          const detail = err instanceof Error ? err.message : "请稍后重试。";
+          setAuthRecoveryError(`暂时无法验证登录状态。${detail}`);
         }
       })
       .finally(() => {
-        if (active) {
+        if (active && accountRef.current === account) {
           setIsCheckingAuth(false);
         }
       });
@@ -203,7 +223,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [authToken]);
+  }, [authToken, authRetry]);
 
   useEffect(() => {
     transcriptRef.current?.scrollTo({
@@ -216,23 +236,46 @@ export function App() {
     return () => closeSocket();
   }, []);
 
-  const canStart = Boolean(currentUser && authToken && jdText.trim().length >= 10 && !isStarting);
+  const resumeFileError = validateResumeFile(resumeFile);
+  const canStart = Boolean(
+    currentUser &&
+      authToken &&
+      jdText.trim().length >= 10 &&
+      (setupMode === "professional" || setupMode === "practice") &&
+      Number.isInteger(maxFollowUps) &&
+      maxFollowUps >= 0 &&
+      maxFollowUps <= 5 &&
+      !resumeFileError &&
+      !isStarting,
+  );
 
   async function loadHistory() {
-    if (!authToken) return;
+    const account = accountRef.current;
+    if (!authToken || account.token !== authToken) return;
+    const requestId = ++historyRequestRef.current;
     setIsHistoryLoading(true);
     setHistoryError("");
     try {
-      setHistoryItems(await listInterviewSessions(authToken));
+      const items = await listInterviewSessions(authToken);
+      if (accountRef.current === account && historyRequestRef.current === requestId) {
+        setHistoryItems(items);
+      }
     } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : "加载历史记录失败。");
+      if (accountRef.current === account && historyRequestRef.current === requestId) {
+        setHistoryError(err instanceof Error ? err.message : "加载历史记录失败。");
+      }
     } finally {
-      setIsHistoryLoading(false);
+      if (accountRef.current === account && historyRequestRef.current === requestId) {
+        setIsHistoryLoading(false);
+      }
     }
   }
 
   async function handleAuthSubmit(event: FormEvent) {
     event.preventDefault();
+    if (authSubmitRef.current || accountRef.current.token || isCheckingAuth) return;
+    const account = accountRef.current;
+    authSubmitRef.current = account;
     setAuthError("");
     setIsAuthenticating(true);
     try {
@@ -244,16 +287,30 @@ export function App() {
               password: authPassword,
               displayName: displayName.trim(),
             });
+      if (accountRef.current !== account) return;
       localStorage.setItem(AUTH_TOKEN_KEY, response.access_token);
+      accountRef.current = { token: response.access_token };
       setAuthToken(response.access_token);
       setCurrentUser(response.user);
       setAuthPassword("");
-      setView("setup");
+      setDisplayName("");
+      setAuthRecoveryError("");
+      navigateTo("setup");
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "认证失败，请稍后重试。");
+      if (accountRef.current === account) {
+        setAuthError(err instanceof Error ? err.message : "认证失败，请稍后重试。");
+      }
     } finally {
-      setIsAuthenticating(false);
+      if (authSubmitRef.current === account) {
+        authSubmitRef.current = null;
+        setIsAuthenticating(false);
+      }
     }
+  }
+
+  function navigateTo(nextView: View) {
+    navigationRef.current += 1;
+    setView(nextView);
   }
 
   function clearReconnectTimer() {
@@ -279,49 +336,103 @@ export function App() {
   }
 
   function handleLogout() {
-    closeSocket();
+    accountRef.current = { token: "" };
+    authSubmitRef.current = null;
+    startPendingRef.current = false;
     localStorage.removeItem(AUTH_TOKEN_KEY);
     setAuthToken("");
     setCurrentUser(null);
+    setAuthMode("login");
+    setAuthUsername("");
     setAuthPassword("");
+    setDisplayName("");
     setAuthError("");
+    setAuthRecoveryError("");
+    setIsCheckingAuth(false);
+    setIsAuthenticating(false);
+    setJdText(sampleJd);
+    setSetupMode("professional");
+    setMode("professional");
+    setMaxFollowUps(2);
+    setResumeFile(null);
+    setResumeOutcome(null);
+    setSetupError("");
+    setIsStarting(false);
+    setHistoryItems([]);
+    setHistoryError("");
+    setIsHistoryLoading(false);
     resetAll();
   }
 
+  function handleResumeFile(file: File | null) {
+    if (startPendingRef.current) return;
+    setResumeFile(file);
+    setResumeOutcome(null);
+    setSetupError("");
+  }
+
   async function handleStart() {
-    if (!canStart) return;
+    const account = accountRef.current;
+    if (!canStart || startPendingRef.current || account.token !== authToken) return;
+    const navigation = navigationRef.current;
+    startPendingRef.current = true;
     setIsStarting(true);
+    setResumeOutcome(null);
+    setSetupError("");
     setError("");
     setStatus(resumeFile ? "正在上传并解析简历，请稍候。" : "正在创建面试会话。");
     try {
       const response = await startInterview({
         jdText: jdText.trim(),
         maxFollowUps,
-        mode,
+        mode: setupMode,
         token: authToken,
         resumeFile,
       });
+      if (accountRef.current !== account || navigationRef.current !== navigation) return;
+      if (typeof response.session_id !== "string" || !response.session_id.trim()) {
+        throw new Error("服务未返回有效的面试会话编号，请重试。");
+      }
+      if (resumeFile && response.resume) {
+        setResumeOutcome({ status: "parsed", result: response.resume });
+      }
       setSessionId(response.session_id);
       lastEventSequenceRef.current = 0;
+      setMode(response.mode);
       setResume(response.resume ?? null);
-      setMessages([
-        {
-          id: uid(),
-          role: "system",
-          content:
-            response.mode === "professional"
-              ? "专业面试会话已创建，正在准备第一题。"
-              : "练习面试会话已创建，正在准备第一题。",
-        },
-      ]);
-      setView("interview");
+      setCurrentTurn(null);
+      setAnswer("");
+      setIsAwaitingAnswer(false);
+      setReport(null);
+      const opening: ChatItem = {
+        id: uid(),
+        role: "system",
+        content:
+          response.mode === "professional"
+            ? "专业面试会话已创建，正在准备第一题。"
+            : "练习面试会话已创建，正在准备第一题。",
+      };
+      const warnings = response.resume?.warnings;
+      if (warnings?.length) {
+        opening.content += `\n简历解析提示：\n${warnings.join("\n")}`;
+      }
+      setMessages([opening]);
+      navigateTo("interview");
       connectSocket(response.session_id);
       void loadHistory();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建面试失败");
-      setStatus("创建会话失败，请检查登录状态、后端服务或模型配置。");
+      if (accountRef.current !== account || navigationRef.current !== navigation) return;
+      const message = err instanceof Error ? err.message : "创建面试失败，请重试。";
+      if (resumeFile) {
+        setResumeOutcome({ status: "failed", error: message });
+      } else {
+        setSetupError(message);
+      }
     } finally {
-      setIsStarting(false);
+      if (accountRef.current === account) {
+        startPendingRef.current = false;
+        setIsStarting(false);
+      }
     }
   }
 
@@ -358,7 +469,8 @@ export function App() {
     id = sessionId,
     options: { resetAttempts?: boolean } = { resetAttempts: true },
   ) {
-    if (!id || !authToken) return;
+    const account = accountRef.current;
+    if (!id || !authToken || account.token !== authToken) return;
 
     if (options.resetAttempts) {
       reconnectAttemptsRef.current = 0;
@@ -377,7 +489,7 @@ export function App() {
     socketRef.current = ws;
 
     ws.onopen = () => {
-      if (socketRef.current !== ws) return;
+      if (socketRef.current !== ws || accountRef.current !== account) return;
       reconnectAttemptsRef.current = 0;
       setError("");
       setConnection("open");
@@ -385,19 +497,19 @@ export function App() {
     };
 
     ws.onmessage = (event) => {
-      if (socketRef.current !== ws) return;
+      if (socketRef.current !== ws || accountRef.current !== account) return;
       const payload = JSON.parse(event.data) as ServerMessage;
       handleServerMessage(payload);
     };
 
     ws.onerror = () => {
-      if (socketRef.current !== ws) return;
+      if (socketRef.current !== ws || accountRef.current !== account) return;
       setConnection("error");
       setError("WebSocket 连接异常，请稍后重连或检查后端服务。");
     };
 
     ws.onclose = () => {
-      if (socketRef.current !== ws) return;
+      if (socketRef.current !== ws || accountRef.current !== account) return;
 
       socketRef.current = null;
       setConnection((prev) => (prev === "error" ? "error" : "closed"));
@@ -407,37 +519,47 @@ export function App() {
 
   async function openHistoryView() {
     closeSocket();
-    setView("history");
+    navigateTo("history");
     await loadHistory();
   }
 
   async function openHistoricalReport(item: InterviewSessionSummary) {
+    const account = accountRef.current;
+    if (!authToken || account.token !== authToken) return;
+    const navigation = ++navigationRef.current;
     setError("");
     try {
       const data = await getInterviewReport(authToken, item.session_id);
+      if (accountRef.current !== account || navigationRef.current !== navigation) return;
       closeSocket();
       setSessionId(item.session_id);
       setMode(item.mode);
       setMessages([]);
       setReport(data);
       setConnection("idle");
-      setView("report");
+      navigateTo("report");
     } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : "加载报告失败。");
+      if (accountRef.current === account && navigationRef.current === navigation) {
+        setHistoryError(err instanceof Error ? err.message : "加载报告失败。");
+      }
     }
   }
 
   async function downloadReport(sessionId: string, format: "markdown" | "pdf") {
+    const account = accountRef.current;
+    if (!authToken || account.token !== authToken) return;
     setError("");
     setHistoryError("");
     try {
       const blob = await exportInterviewReport(authToken, sessionId, format);
+      if (accountRef.current !== account) return;
       if (format === "pdf") {
-        openPrintableReport(blob, sessionId);
+        openPrintableReport(blob, sessionId, () => accountRef.current === account);
         return;
       }
       downloadBlob(blob, `interview-report-${sessionId.slice(0, 8)}.md`);
     } catch (err) {
+      if (accountRef.current !== account) return;
       const message = err instanceof Error ? err.message : "导出报告失败。";
       setError(message);
       setHistoryError(message);
@@ -463,7 +585,7 @@ export function App() {
     setError("");
     setStatus("正在恢复历史面试。");
     setStage("resuming");
-    setView("interview");
+    navigateTo("interview");
     connectSocket(item.session_id);
   }
 
@@ -656,7 +778,7 @@ export function App() {
       setReport(payload.data);
       setStatus("报告已生成。");
       setStage("completed");
-      setView("report");
+      navigateTo("report");
       void loadHistory();
       return;
     }
@@ -695,11 +817,13 @@ export function App() {
 
   function resetAll() {
     closeSocket();
-    setView("setup");
+    navigateTo("setup");
+    lastEventSequenceRef.current = 0;
     setSessionId("");
     setMessages([]);
     setCurrentTurn(null);
     setAnswer("");
+    setIsAwaitingAnswer(false);
     setStatus("填写 JD，可选上传简历后开始模拟面试。");
     setStage("ready");
     setError("");
@@ -721,10 +845,7 @@ export function App() {
         connection={connection}
         health={health}
         onBrandClick={resetAll}
-        onOpenSetup={() => {
-          closeSocket();
-          setView("setup");
-        }}
+        onOpenSetup={resetAll}
         onOpenHistory={openHistoryView}
         onLogout={handleLogout}
       />
@@ -732,7 +853,12 @@ export function App() {
       {!currentUser && (
         <AuthPage
           mode={authMode}
-          setMode={setAuthMode}
+          setMode={(nextMode) => {
+            if (nextMode === authMode) return;
+            setAuthMode(nextMode);
+            setAuthPassword("");
+            setAuthError("");
+          }}
           username={authUsername}
           setUsername={setAuthUsername}
           password={authPassword}
@@ -741,7 +867,11 @@ export function App() {
           setDisplayName={setDisplayName}
           isSubmitting={isAuthenticating}
           isChecking={isCheckingAuth}
+          hasStoredSession={Boolean(authToken)}
+          recoveryError={authRecoveryError}
           error={authError}
+          onRetry={() => setAuthRetry((retry) => retry + 1)}
+          onUseAnotherAccount={handleLogout}
           onSubmit={handleAuthSubmit}
         />
       )}
@@ -749,17 +879,19 @@ export function App() {
       {currentUser && view === "setup" && (
         <SetupPage
           jdText={jdText}
+          isSampleJd={jdText === sampleJd}
           setJdText={setJdText}
-          mode={mode}
-          setMode={setMode}
+          mode={setupMode}
+          setMode={setSetupMode}
           maxFollowUps={maxFollowUps}
           setMaxFollowUps={setMaxFollowUps}
-          currentUser={currentUser}
           resumeFile={resumeFile}
-          setResumeFile={setResumeFile}
+          resumeFileError={resumeFileError}
+          resumeOutcome={resumeOutcome}
+          onResumeFileChange={handleResumeFile}
           isStarting={isStarting}
           canStart={canStart}
-          error={error}
+          error={setupError}
           onStart={handleStart}
         />
       )}
@@ -783,10 +915,7 @@ export function App() {
           onSubmitAnswer={submitAnswer}
           onStop={stopInterview}
           onReconnect={() => connectSocket(sessionId, { resetAttempts: true })}
-          onBack={() => {
-            closeSocket();
-            setView("setup");
-          }}
+          onBack={resetAll}
         />
       )}
 
@@ -809,238 +938,11 @@ export function App() {
           sessionId={sessionId}
           messages={messages}
           onRestart={resetAll}
-          onBackToInterview={() => setView("interview")}
+          onBackToInterview={() => navigateTo("interview")}
           onExport={downloadReport}
         />
       )}
     </main>
-  );
-}
-
-function AuthPage(props: {
-  mode: AuthMode;
-  setMode: (value: AuthMode) => void;
-  username: string;
-  setUsername: (value: string) => void;
-  password: string;
-  setPassword: (value: string) => void;
-  displayName: string;
-  setDisplayName: (value: string) => void;
-  isSubmitting: boolean;
-  isChecking: boolean;
-  error: string;
-  onSubmit: (event: FormEvent) => void;
-}) {
-  const isRegister = props.mode === "register";
-  return (
-    <section className="auth-layout">
-      <div className="auth-copy">
-        <span className="eyebrow">用户工作区</span>
-        <h1>先登录，再开始你的专属模拟面试</h1>
-        <p>
-          每个账号会拥有独立的面试会话、短期检查点和长期记忆空间，后续可以继续扩展历史记录与报告管理。
-        </p>
-        <div className="signal-strip">
-          <span>JWT 身份认证</span>
-          <span>账号隔离会话</span>
-          <span>长期记忆绑定用户</span>
-        </div>
-      </div>
-
-      <form className="auth-panel" onSubmit={props.onSubmit}>
-        <div className="panel-heading">
-          <KeyRound size={20} />
-          <div>
-            <h2>{isRegister ? "创建账号" : "登录账号"}</h2>
-            <p>{isRegister ? "注册后会自动进入面试工作台。" : "使用你的账号进入个人面试空间。"}</p>
-          </div>
-        </div>
-
-        <div className="mode-switch" aria-label="认证模式">
-          <button
-            className={!isRegister ? "active" : ""}
-            onClick={() => props.setMode("login")}
-            type="button"
-          >
-            登录
-          </button>
-          <button
-            className={isRegister ? "active" : ""}
-            onClick={() => props.setMode("register")}
-            type="button"
-          >
-            注册
-          </button>
-        </div>
-
-        <label className="field">
-          <span>用户名</span>
-          <input
-            autoComplete="username"
-            minLength={3}
-            maxLength={64}
-            required
-            value={props.username}
-            onChange={(event) => props.setUsername(event.target.value)}
-            placeholder="例如 guguohan"
-          />
-        </label>
-
-        {isRegister && (
-          <label className="field">
-            <span>显示名称</span>
-            <input
-              autoComplete="name"
-              maxLength={64}
-              value={props.displayName}
-              onChange={(event) => props.setDisplayName(event.target.value)}
-              placeholder="可选，用于页面右上角展示"
-            />
-          </label>
-        )}
-
-        <label className="field">
-          <span>密码</span>
-          <input
-            autoComplete={isRegister ? "new-password" : "current-password"}
-            minLength={isRegister ? 6 : 1}
-            maxLength={128}
-            required
-            type="password"
-            value={props.password}
-            onChange={(event) => props.setPassword(event.target.value)}
-            placeholder={isRegister ? "至少 6 位" : "输入密码"}
-          />
-        </label>
-
-        {props.error && (
-          <div className="error-callout">
-            <AlertCircle size={16} />
-            {props.error}
-          </div>
-        )}
-
-        <button className="primary-action" disabled={props.isSubmitting || props.isChecking} type="submit">
-          {props.isSubmitting || props.isChecking ? <Loader2 className="spin" size={18} /> : <KeyRound size={18} />}
-          {props.isChecking ? "正在检查登录状态" : isRegister ? "注册并进入" : "登录"}
-        </button>
-      </form>
-    </section>
-  );
-}
-
-function SetupPage(props: {
-  jdText: string;
-  setJdText: (value: string) => void;
-  mode: InterviewMode;
-  setMode: (value: InterviewMode) => void;
-  maxFollowUps: number;
-  setMaxFollowUps: (value: number) => void;
-  currentUser: UserPublic;
-  resumeFile: File | null;
-  setResumeFile: (file: File | null) => void;
-  isStarting: boolean;
-  canStart: boolean;
-  error: string;
-  onStart: () => void;
-}) {
-  return (
-    <section className="setup-layout">
-      <div className="setup-copy">
-        <span className="eyebrow">AI 模拟面试工作台</span>
-        <h1>把 JD 和简历变成一场可追问的技术面试</h1>
-        <p>
-          系统会分析岗位要求和候选人经历，结合 RAG 题库、长期记忆和多 Agent
-          工作流生成问题，并在实时对话后输出结构化评估报告。
-        </p>
-        <div className="signal-strip">
-          <span>JD / 简历驱动</span>
-          <span>RAG 个性化出题</span>
-          <span>WebSocket 实时面试</span>
-          <span>结构化评估报告</span>
-        </div>
-      </div>
-
-      <div className="setup-panel">
-        <div className="panel-heading">
-          <ClipboardList size={20} />
-          <div>
-            <h2>创建面试会话</h2>
-            <p>
-              当前账号：{props.currentUser.display_name || props.currentUser.username}。粘贴目标岗位 JD，专业模式下建议上传简历。
-            </p>
-          </div>
-        </div>
-
-        <label className="field">
-          <span>岗位 JD</span>
-          <textarea
-            value={props.jdText}
-            onChange={(event) => props.setJdText(event.target.value)}
-            rows={9}
-            placeholder="粘贴目标岗位描述，包含职责、技能要求和经验要求。"
-          />
-        </label>
-
-        <div className="grid-2">
-          <label className="field">
-            <span>每题最多追问</span>
-            <input
-              type="number"
-              min={0}
-              max={5}
-              value={props.maxFollowUps}
-              onChange={(event) => props.setMaxFollowUps(Number(event.target.value))}
-            />
-          </label>
-          <div className="identity-note">
-            <User size={16} />
-            <span>面试记录会自动绑定当前登录账号。</span>
-          </div>
-        </div>
-
-        <div className="mode-switch" aria-label="面试模式">
-          <button
-            className={props.mode === "professional" ? "active" : ""}
-            onClick={() => props.setMode("professional")}
-            type="button"
-          >
-            <Sparkles size={16} />
-            专业面试
-          </button>
-          <button
-            className={props.mode === "practice" ? "active" : ""}
-            onClick={() => props.setMode("practice")}
-            type="button"
-          >
-            <MessageSquareText size={16} />
-            练习模式
-          </button>
-        </div>
-
-        <label className="upload-box">
-          <Upload size={20} />
-          <input
-            type="file"
-            accept=".pdf,.png,.jpg,.jpeg"
-            onChange={(event) => props.setResumeFile(event.target.files?.[0] ?? null)}
-          />
-          <span>{props.resumeFile ? props.resumeFile.name : "上传简历，可选 PDF / PNG / JPG"}</span>
-        </label>
-
-        {props.error && (
-          <div className="error-callout">
-            <AlertCircle size={16} />
-            {props.error}
-          </div>
-        )}
-
-        <button className="primary-action" disabled={!props.canStart} onClick={props.onStart}>
-          {props.isStarting ? <Loader2 className="spin" size={18} /> : <Play size={18} />}
-          {props.isStarting ? "正在启动" : "开始模拟面试"}
-        </button>
-      </div>
-    </section>
   );
 }
 
@@ -1187,7 +1089,7 @@ function downloadBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-function openPrintableReport(blob: Blob, sessionId: string) {
+function openPrintableReport(blob: Blob, sessionId: string, canPrint: () => boolean) {
   const url = URL.createObjectURL(blob);
   const win = window.open(url, `interview-report-${sessionId.slice(0, 8)}`);
   if (!win) {
@@ -1195,6 +1097,7 @@ function openPrintableReport(blob: Blob, sessionId: string) {
     return;
   }
   win.addEventListener("load", () => {
+    if (!canPrint()) return;
     win.focus();
     win.print();
   });
