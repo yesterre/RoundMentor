@@ -910,6 +910,8 @@ button:disabled {
 
 .report-hero h1 {
   margin: var(--space-1) 0;
+  font-size: clamp(52px, 5vw, 56px);
+  line-height: 1.1;
 }
 
 .report-hero p {
