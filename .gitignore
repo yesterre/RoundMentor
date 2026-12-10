@@ -48,3 +48,5 @@ web/.tmp-vite*.log
 
 exports/
 uploads/
+
+docs/design-reference

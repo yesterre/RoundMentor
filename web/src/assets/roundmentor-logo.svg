@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" fill="none">
+  <title>RoundMentor Logo</title>
+  <defs>
+    <!-- Deep Charcoal Rounded Square Gradient -->
+    <linearGradient id="rm-bg-grad" x1="12" y1="4" x2="116" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#27272A"/>
+      <stop offset="50%" stop-color="#18181B"/>
+      <stop offset="100%" stop-color="#0E0E11"/>
+    </linearGradient>
+
+    <!-- Subtle Inner Rim Highlight -->
+    <linearGradient id="rm-border-grad" x1="16" y1="0" x2="112" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Blue-Purple Accent Gradient for Follow-Up Vector -->
+    <linearGradient id="rm-vector-grad" x1="68" y1="74" x2="90" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+
+    <!-- Bright Blue-Purple Gradient for AI Sparkle -->
+    <linearGradient id="rm-sparkle-grad" x1="84" y1="20" x2="106" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="52%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Layer 1: Full-Bleed Rounded Square Base -->
+  <g id="background">
+    <rect x="0" y="0" width="128" height="128" rx="30" fill="url(#rm-bg-grad)"/>
+    <rect x="1" y="1" width="126" height="126" rx="29" stroke="url(#rm-border-grad)" stroke-width="2"/>
+  </g>
+
+  <!-- Layer 2: White Abstract Dialogue-Loop "R" -->
+  <g id="dialogue-loop-r">
+    <path
+      d="M 36 94 V 38 A 4 4 0 0 1 40 34 H 63 A 14.5 14.5 0 0 1 63 63 H 52"
+      stroke="#FFFFFF"
+      stroke-width="10.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Layer 3: Blue-Purple Follow-Up Vector (R Leg + Directional Arrow) -->
+  <g id="followup-vector">
+    <path
+      d="M 69 75 L 86.5 92.5"
+      stroke="url(#rm-vector-grad)"
+      stroke-width="8.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M 75 93 H 87 V 81"
+      stroke="url(#rm-vector-grad)"
+      stroke-width="8.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Layer 4: AI Sparkle Star -->
+  <g id="ai-sparkle">
+    <path
+      d="M 95 20.5 C 95 28.6 98.4 32 106.5 32 C 98.4 32 95 35.4 95 43.5 C 95 35.4 91.6 32 83.5 32 C 91.6 32 95 28.6 95 20.5 Z"
+      fill="url(#rm-sparkle-grad)"
+    />
+  </g>
+</svg>

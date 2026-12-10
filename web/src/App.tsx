@@ -1,9 +1,7 @@
 import {
-  Activity,
   AlertCircle,
   ArrowLeft,
   Bot,
-  Brain,
   CheckCircle2,
   CircleStop,
   ClipboardList,
@@ -11,7 +9,6 @@ import {
   History,
   KeyRound,
   Loader2,
-  LogOut,
   MessageSquareText,
   Play,
   RotateCcw,
@@ -23,7 +20,6 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, RefObject } from "react";
 import {
-  API_BASE_URL,
   checkHealth,
   exportInterviewReport,
   getInterviewReport,
@@ -34,6 +30,8 @@ import {
   startInterview,
   websocketUrl,
 } from "./api";
+import { AppHeader } from "./components/AppHeader";
+import type { ConnectionState, View } from "./components/AppHeader";
 import type {
   ChatItem,
   CurrentTurn,
@@ -59,8 +57,6 @@ const sampleJd = `岗位：AI 应用开发工程师
 - 熟悉 REST API、WebSocket、数据库和基础部署流程；
 - 有 AI 应用项目经验，能解释架构设计、异常处理和效果评估方法。`;
 
-type View = "setup" | "history" | "interview" | "report";
-type ConnectionState = "idle" | "connecting" | "open" | "closed" | "error";
 type AuthMode = "login" | "register";
 
 const uid = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -719,58 +715,19 @@ export function App() {
 
   return (
     <main className="app-shell">
-      <div className="ambient ambient-left" />
-      <div className="ambient ambient-right" />
-      <header className="topbar">
-        <button className="brand" onClick={resetAll} title="回到开始页">
-          <span className="brand-mark">
-            <Brain size={18} />
-          </span>
-          <span>
-            <strong>AI Mock Interview</strong>
-            <small>JD 与简历驱动的 Agent 面试系统</small>
-          </span>
-        </button>
-        <div className="topbar-actions">
-          {currentUser && (
-            <span className="api-pill" title={currentUser.username}>
-              <User size={14} />
-              {currentUser.display_name || currentUser.username}
-            </span>
-          )}
-          <StatusPill connection={connection} />
-          <span className="api-pill" title={API_BASE_URL}>
-            <Activity size={14} />
-            {health?.status === "ok" ? health.model ?? "后端在线" : "检查后端"}
-          </span>
-          {currentUser && (
-            <button className="icon-text-button" onClick={handleLogout} type="button">
-              <LogOut size={14} />
-              退出
-            </button>
-          )}
-        </div>
-      </header>
-
-      {currentUser && (
-        <nav className="view-tabs" aria-label="工作台视图">
-          <button
-            className={view === "setup" ? "active" : ""}
-            onClick={() => {
-              closeSocket();
-              setView("setup");
-            }}
-            type="button"
-          >
-            <Play size={15} />
-            开始面试
-          </button>
-          <button className={view === "history" ? "active" : ""} onClick={openHistoryView} type="button">
-            <History size={15} />
-            历史记录
-          </button>
-        </nav>
-      )}
+      <AppHeader
+        currentUser={currentUser}
+        view={view}
+        connection={connection}
+        health={health}
+        onBrandClick={resetAll}
+        onOpenSetup={() => {
+          closeSocket();
+          setView("setup");
+        }}
+        onOpenHistory={openHistoryView}
+        onLogout={handleLogout}
+      />
 
       {!currentUser && (
         <AuthPage
@@ -1543,21 +1500,5 @@ function ReportList(props: {
         ))}
       </div>
     </section>
-  );
-}
-
-function StatusPill({ connection }: { connection: ConnectionState }) {
-  const label: Record<ConnectionState, string> = {
-    idle: "未连接",
-    connecting: "连接中",
-    open: "实时连接",
-    closed: "已断开",
-    error: "连接异常",
-  };
-  return (
-    <span className={`status-pill ${connection}`}>
-      <span />
-      {label[connection]}
-    </span>
   );
 }
