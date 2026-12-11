@@ -110,7 +110,7 @@ export function AuthPage(props: AuthPageProps) {
               <span>用户名</span>
               <input
                 autoComplete="username"
-                minLength={3}
+                minLength={isRegister ? 3 : 1}
                 maxLength={64}
                 required
                 disabled={busy}

@@ -844,6 +844,7 @@ export function App() {
         view={view}
         connection={connection}
         health={health}
+        navigationDisabled={isStarting}
         onBrandClick={resetAll}
         onOpenSetup={resetAll}
         onOpenHistory={openHistoryView}

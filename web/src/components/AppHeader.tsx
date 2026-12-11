@@ -11,6 +11,7 @@ type AppHeaderProps = {
   view: View;
   connection: ConnectionState;
   health: { status: string; model?: string } | null;
+  navigationDisabled: boolean;
   onBrandClick: () => void;
   onOpenSetup: () => void;
   onOpenHistory: () => void;
@@ -22,6 +23,7 @@ export function AppHeader({
   view,
   connection,
   health,
+  navigationDisabled,
   onBrandClick,
   onOpenSetup,
   onOpenHistory,
@@ -29,7 +31,13 @@ export function AppHeader({
 }: AppHeaderProps) {
   return (
     <header className="topbar">
-      <button className="brand" type="button" onClick={onBrandClick} title="回到开始页">
+      <button
+        className="brand"
+        type="button"
+        disabled={navigationDisabled}
+        onClick={onBrandClick}
+        title="回到开始页"
+      >
         <img className="brand-mark" src={logoUrl} alt="" width={34} height={34} />
         <span>RoundMentor</span>
       </button>
@@ -40,6 +48,7 @@ export function AppHeader({
             className={view === "setup" ? "active" : ""}
             aria-current={view === "setup" ? "page" : undefined}
             type="button"
+            disabled={navigationDisabled}
             onClick={onOpenSetup}
           >
             <Play size={15} aria-hidden="true" />
@@ -49,6 +58,7 @@ export function AppHeader({
             className={view === "history" ? "active" : ""}
             aria-current={view === "history" ? "page" : undefined}
             type="button"
+            disabled={navigationDisabled}
             onClick={onOpenHistory}
           >
             <History size={15} aria-hidden="true" />
