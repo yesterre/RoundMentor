@@ -487,6 +487,26 @@ export function App() {
     if (pending) interview.submission = { ...pending, phase: "uncertain" };
   }
 
+  function markInterviewFailed(context: LiveContext) {
+    const { interview } = context;
+    interview.finish = "failed";
+    interview.sync = "blocked";
+    interview.status = "面试处理失败。";
+    interview.error = "当前会话无法继续作答或生成评估报告。";
+    markAnswerUncertain(interview);
+
+    window.clearTimeout(context.connectTimer);
+    window.clearTimeout(context.reconnectTimer);
+    window.clearTimeout(context.reportTimer);
+    context.connectTimer = undefined;
+    context.reconnectTimer = undefined;
+    context.reportTimer = undefined;
+    const ws = context.socket?.ws;
+    context.socket = null;
+    interview.connection = "closed";
+    if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, "interview failed");
+  }
+
   function closeSocket(clearView = true) {
     const context = liveContextRef.current;
     liveContextRef.current = null;
@@ -700,9 +720,7 @@ export function App() {
         return;
       }
       if (snapshot.status === "failed") {
-        markAnswerUncertain(interview);
-        interview.sync = "blocked";
-        interview.error = "会话处理失败，暂时无法恢复作答。";
+        markInterviewFailed(context);
         publishInterview(context);
         return;
       }
@@ -807,7 +825,8 @@ export function App() {
 
   async function checkReport(context: LiveContext, knownSnapshot?: InterviewSessionSnapshot) {
     const interview = context.interview;
-    if (!isActive(context) || context.checkingReport || interview.finish === "ready" || interview.finish === "no-report") return;
+    if (!isActive(context) || context.checkingReport) return;
+    if (interview.finish === "ready" || interview.finish === "no-report" || interview.finish === "failed") return;
     if (context.reportAttempts > REPORT_DELAYS_MS.length) return;
     context.checkingReport = true;
     context.reportAttempts += 1;
@@ -820,8 +839,12 @@ export function App() {
       const snapshot = knownSnapshot ?? await readOwnedSession(context);
       if (!isActive(context)) return;
       updateConfiguration(interview, snapshot);
+      if (snapshot.status === "failed") {
+        retry = false;
+        markInterviewFailed(context);
+        return;
+      }
       if (snapshot.status !== "completed") {
-        if (snapshot.status === "failed") throw new Error("会话处理失败，尚无法取得评估报告。");
         interview.finish = interview.endObserved ? "waiting" : "ending";
         interview.status = interview.endObserved ? "评估报告仍在等待确认。" : "面试结束尚未确认。";
         interview.error = "";

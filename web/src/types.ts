@@ -206,5 +206,6 @@ export type InterviewFinish =
   | "waiting"
   | "ready"
   | "no-report"
+  | "failed"
   | "query-failed"
   | "network-error";

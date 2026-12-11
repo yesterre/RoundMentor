@@ -74,14 +74,17 @@ export function InterviewPage(props: InterviewPageProps) {
   ) ? props.submission : null;
   const draftMoved = Boolean(props.draft.trim() && turn && props.draftPosition !== turn.position);
   const finishing = props.finish !== "active";
-  const ended = props.finish === "ready" || props.finish === "no-report";
+  const failed = props.finish === "failed";
+  const ended = props.finish === "ready" || props.finish === "no-report" || failed;
   const canCheck = !ended && (finishing || props.sync !== "ready" || Boolean(pending));
   const canReconnect = !finishing &&
     (props.connection === "closed" || props.connection === "error" ||
       (props.connection === "open" && props.sync !== "ready"));
-  const connectionLabel = props.connection === "open" && !finishing && props.sync !== "ready"
-    ? props.sync === "syncing" ? "正在同步会话" : "会话尚未同步"
-    : connectionLabels[props.connection];
+  const connectionLabel = failed
+    ? "面试失败"
+    : props.connection === "open" && !finishing && props.sync !== "ready"
+      ? props.sync === "syncing" ? "正在同步会话" : "会话尚未同步"
+      : connectionLabels[props.connection];
 
   useEffect(() => {
     const media = window.matchMedia(wideScreen);
@@ -250,6 +253,12 @@ export function InterviewPage(props: InterviewPageProps) {
             ) : props.submission && props.finish === "active" && (
               <small>{answerLabels[props.submission.phase]}</small>
             )}
+            {failed && props.draft.trim() && (
+              <details className="interview-pending">
+                <summary>查看未提交草稿</summary>
+                <p>{props.draft}</p>
+              </details>
+            )}
             {canCheck || canReconnect || ended ? (
               <div className="interview-actions">
                 {canCheck && (
@@ -260,7 +269,9 @@ export function InterviewPage(props: InterviewPageProps) {
                 {canReconnect && <button className="icon-text-button" onClick={props.onReconnect} type="button">重连</button>}
                 {ended && (
                   <>
-                    <button className="icon-text-button" onClick={props.onHistory} type="button">返回历史报告</button>
+                    <button className="icon-text-button" onClick={props.onHistory} type="button">
+                      {failed ? "返回历史记录" : "返回历史报告"}
+                    </button>
                     <button className="icon-text-button" onClick={props.onBack} type="button">创建新面试</button>
                   </>
                 )}
