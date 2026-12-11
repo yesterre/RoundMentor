@@ -422,7 +422,6 @@ button:disabled {
 .auth-panel,
 .setup-panel,
 .interview-panel,
-.sidebar,
 .report-section,
 .report-hero {
   border: 1px solid var(--border-subtle);
@@ -876,49 +875,73 @@ button:disabled {
   min-height: 46px;
 }
 
+
 .workspace {
   display: grid;
   grid-template-columns: 310px minmax(0, 1fr);
-  gap: 18px;
-  min-height: calc(100vh - 112px);
+  gap: var(--space-5);
+  min-height: max(650px, calc(100dvh - 116px));
+  align-items: start;
 }
 
-.sidebar {
-  padding: 18px;
-  align-self: start;
-  position: sticky;
-  top: 22px;
+.sidebar,
+.interview-side-cards {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
 }
 
-.side-section,
-.progress-box,
-.resume-mini {
-  margin-top: 18px;
-  padding-top: 18px;
-  border-top: 1px solid var(--border-subtle);
+.sidebar > .ghost-button {
+  justify-self: start;
 }
 
-.side-label {
-  display: block;
-  margin-bottom: var(--space-2);
-  color: var(--text-muted);
-  font-size: var(--font-badge);
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+.interview-info > summary {
+  display: none;
 }
 
-.sidebar code {
+.interview-side-card {
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-subcard);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-card);
+  font-size: var(--font-small);
+}
+
+.interview-side-card h3 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--font-body);
+}
+
+.interview-side-card p {
+  margin: var(--space-2) 0 0;
+}
+
+.interview-mode {
   display: inline-block;
-  padding: 6px var(--space-2);
-  border-radius: var(--radius-control);
-  background: var(--bg-canvas);
+  padding: 3px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--accent-indigo-bg);
+  color: var(--accent-indigo);
+  font-size: var(--font-badge);
+  font-weight: 600;
 }
 
 .progress-head {
   display: flex;
+  align-items: baseline;
   justify-content: space-between;
-  margin-bottom: 10px;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 var(--space-2);
+  color: var(--text-secondary);
+}
+
+.progress-head strong {
+  color: var(--text-main);
+  font-size: 2.1rem;
+  line-height: var(--line-tight);
 }
 
 .progress-track,
@@ -936,9 +959,43 @@ button:disabled {
   background: var(--accent-blue);
 }
 
-.progress-box p {
+.interview-facts p {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.interview-facts p + p {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.interview-facts p > span,
+.interview-config p {
   color: var(--text-secondary);
-  margin-bottom: 0;
+}
+
+.interview-config {
+  line-height: 1.6;
+}
+
+.interview-jd-preview,
+.interview-jd p {
+  white-space: pre-wrap;
+}
+
+.interview-jd summary {
+  margin-top: var(--space-2);
+  color: var(--accent-blue);
+  cursor: pointer;
+}
+
+.interview-jd p {
+  max-height: 12rem;
+  overflow: auto;
 }
 
 .tag-list {
@@ -952,24 +1009,32 @@ button:disabled {
   color: var(--accent-indigo);
 }
 
-.resume-mini {
-  display: flex;
-  gap: var(--space-2);
-  color: var(--text-success);
-  line-height: 1.5;
-}
-
 .interview-panel {
   display: grid;
-  grid-template-rows: auto auto minmax(320px, 1fr) auto;
-  min-height: calc(100vh - 112px);
-  overflow: hidden;
+  grid-template-rows: auto minmax(90px, 1fr) auto;
+  height: max(650px, calc(100dvh - 116px));
+  min-width: 0;
 }
 
 .interview-header {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  padding: 22px 22px var(--space-4);
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-6);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.interview-header h1 {
+  margin: 0;
+  font-size: var(--font-section-title);
+}
+
+.interview-header p {
+  margin: var(--space-1) 0 0;
+  color: var(--text-secondary);
+  font-size: var(--font-small);
 }
 
 .interview-actions,
@@ -990,21 +1055,27 @@ button:disabled {
 }
 
 .transcript {
-  grid-row: 3;
+  min-width: 0;
   overflow: auto;
+  overflow-anchor: none;
   padding: var(--space-6);
+  background: var(--bg-subtle);
+}
+
+.transcript:focus-visible {
+  outline-offset: -2px;
 }
 
 .message {
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr);
-  gap: 10px;
+  gap: var(--space-3);
   margin-bottom: 18px;
-  max-width: 860px;
+  max-width: 88%;
 }
 
 .message.candidate {
-  margin-left: auto;
+  margin-inline-start: auto;
   grid-template-columns: minmax(0, 1fr) 34px;
 }
 
@@ -1013,15 +1084,15 @@ button:disabled {
   grid-row: 1;
 }
 
-.message.candidate .bubble {
+.message.candidate .message-content {
   grid-column: 1;
   grid-row: 1;
-  background: var(--text-main);
-  color: var(--bg-card);
+  justify-self: end;
 }
 
-.message.candidate .bubble p,
-.message.candidate .message-meta {
+.message.candidate .bubble {
+  background: var(--primary);
+  border-color: var(--primary);
   color: var(--bg-card);
 }
 
@@ -1031,69 +1102,136 @@ button:disabled {
   width: 34px;
   height: 34px;
   border-radius: var(--radius-control);
+  background: var(--primary);
+  color: var(--bg-card);
+}
+
+.message.candidate .avatar,
+.message.system .avatar {
   background: var(--bg-canvas);
-  color: var(--text-main);
+  color: var(--text-secondary);
 }
 
 .bubble {
-  padding: 14px var(--space-4);
+  padding: var(--space-4);
   border-radius: var(--radius-subcard);
-  background: var(--bg-subtle);
+  background: var(--bg-card);
   border: 1px solid var(--border-subtle);
-}
-
-.message.system {
-  max-width: 100%;
 }
 
 .message.system .bubble {
   background: var(--accent-amber-bg);
-  border-color: var(--border-subtle);
 }
 
 .message-meta {
-  display: block;
-  margin-bottom: 7px;
-  color: var(--accent-blue);
-  font-size: var(--font-badge);
-  font-weight: 800;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-meta);
 }
 
 .bubble p {
   margin: 0;
-  color: var(--text-main);
   line-height: var(--line-reading);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.thinking-line {
-  display: inline-flex;
-  align-items: center;
+.interview-footer {
+  position: relative;
+  min-width: 0;
+  padding: var(--space-3) var(--space-6) var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+
+.interview-feedback {
+  display: grid;
   gap: var(--space-2);
-  margin-left: 44px;
+  max-height: 10rem;
+  overflow: auto;
+  padding: 3px;
+  margin: -3px;
   color: var(--text-secondary);
   font-size: var(--font-small);
 }
 
+.interview-feedback p,
+.interview-feedback .error-callout {
+  margin: 0;
+}
+
+.interview-feedback .error-callout > svg {
+  flex: none;
+  align-self: flex-start;
+  margin-top: 3px;
+}
+
+.interview-pending {
+  color: var(--text-warning);
+}
+
+.interview-pending summary {
+  cursor: pointer;
+}
+
+.interview-pending p {
+  max-height: 6rem;
+  margin: var(--space-1) 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.interview-jump {
+  position: absolute;
+  right: var(--space-5);
+  bottom: calc(100% + var(--space-2));
+  box-shadow: var(--shadow-card);
+}
+
 .composer {
   display: grid;
-  grid-row: 4;
-  grid-template-columns: minmax(0, 1fr) 54px;
-  gap: 10px;
-  padding: var(--space-4);
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-card);
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-subcard);
+  background: var(--bg-subtle);
 }
 
 .composer textarea {
-  min-height: 74px;
-  max-height: 180px;
+  min-height: 62px;
+  max-height: 156px;
+  field-sizing: content;
+  overflow: auto;
   resize: vertical;
-  padding: var(--space-3);
+  padding: var(--space-2);
+}
+
+.interview-draft-notice {
+  margin: 0;
+  font-size: var(--font-small);
+  color: var(--text-warning);
+}
+
+.composer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--font-badge);
 }
 
 .send-button {
-  min-height: 74px;
+  min-height: 40px;
+  padding-inline: var(--space-4);
+  margin-inline-start: auto;
 }
 
 .error-callout {
@@ -1106,10 +1244,6 @@ button:disabled {
   background: var(--accent-rose-bg);
   border: 1px solid var(--border-subtle);
   margin-bottom: 14px;
-}
-
-.interview-panel > .error-callout {
-  margin: 14px 22px 0;
 }
 
 .report-layout {
@@ -1342,15 +1476,57 @@ button:disabled {
     justify-content: flex-start;
   }
 
-  .sidebar {
-    position: static;
+  .live-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    min-height: 0;
+  }
+
+  .live-shell > .topbar {
+    flex: none;
+    width: 100%;
+  }
+
+  .workspace {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    grid-template-rows: auto minmax(460px, 1fr);
+    gap: var(--space-3);
+  }
+
+  .sidebar > .danger-button {
+    grid-row: 1;
+    grid-column: 2;
+    justify-self: end;
+  }
+
+  .interview-info {
+    grid-column: 1 / -1;
+  }
+
+  .interview-info > summary {
+    display: list-item;
+    width: fit-content;
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-control);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: var(--font-small);
+    cursor: pointer;
+  }
+
+  .interview-info[open] > summary {
+    margin-bottom: var(--space-3);
   }
 
   .interview-panel {
-    min-height: 70vh;
+    height: auto;
+    align-self: stretch;
   }
 
-  .interview-header,
   .grade-lockup {
     align-items: flex-start;
     flex-direction: column;
@@ -1393,5 +1569,19 @@ button:disabled {
   .report-hero,
   .report-section {
     padding: var(--space-4);
+  }
+
+  .interview-header,
+  .interview-footer,
+  .transcript {
+    padding-inline: var(--space-3);
+  }
+
+  .message {
+    gap: var(--space-2);
+  }
+
+  .message .bubble {
+    padding: var(--space-3);
   }
 }

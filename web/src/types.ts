@@ -43,6 +43,22 @@ export interface InterviewSessionSummary {
   completed_at?: string | null;
 }
 
+export interface SessionChatMessage {
+  role: "interviewer" | "candidate" | "system";
+  content: string;
+}
+
+export interface InterviewSessionSnapshot {
+  session_id: string;
+  user_id: string;
+  jd_text: string;
+  status: InterviewSessionSummary["status"];
+  current_question_index: number;
+  follow_up_count: number;
+  max_follow_ups: number;
+  conversation_history: SessionChatMessage[];
+}
+
 export interface ResumeParseMetadata {
   file_name: string;
   file_type: string;
@@ -156,18 +172,39 @@ export type ServerMessage =
       sequence?: number | null;
     };
 
-export interface ChatItem {
+export type InterviewTurnMessage = Extract<ServerMessage, { type: "question" | "follow_up" }>;
+
+export interface ChatItem extends SessionChatMessage {
   id: string;
-  role: "interviewer" | "candidate" | "system";
-  content: string;
   meta?: string;
-  streaming?: boolean;
 }
 
 export interface CurrentTurn {
-  questionIndex?: number;
+  position: number;
+  questionIndex: number;
+  followUpNumber: number;
   totalQuestions?: number;
   skillTags?: string[];
   difficulty?: string;
-  followUpNumber?: number;
 }
+
+export interface AnswerSubmission {
+  phase: "sending" | "processing" | "confirmed" | "uncertain" | "failed";
+  userId: string;
+  sessionId: string;
+  turn: CurrentTurn;
+  answerId: string;
+  originalText: string;
+}
+
+export type InterviewSync = "syncing" | "ready" | "blocked";
+
+export type InterviewFinish =
+  | "active"
+  | "submitting"
+  | "ending"
+  | "waiting"
+  | "ready"
+  | "no-report"
+  | "query-failed"
+  | "network-error";

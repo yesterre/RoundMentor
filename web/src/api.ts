@@ -2,6 +2,7 @@ import type {
   AuthTokenResponse,
   InterviewMode,
   InterviewReport,
+  InterviewSessionSnapshot,
   InterviewSessionSummary,
   StartInterviewResponse,
   UserPublic,
@@ -147,9 +148,26 @@ export async function listInterviewSessions(token: string): Promise<InterviewSes
   return payload.items;
 }
 
-export async function getInterviewReport(token: string, sessionId: string): Promise<InterviewReport> {
+export async function getInterviewSession(
+  token: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<InterviewSessionSnapshot> {
+  const response = await request(`${API_BASE_URL}/interview/session/${encodeURIComponent(sessionId)}`, {
+    headers: authHeaders(token),
+    signal,
+  });
+  return parseJson(response);
+}
+
+export async function getInterviewReport(
+  token: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<InterviewReport> {
   const response = await request(`${API_BASE_URL}/interview/report/${sessionId}`, {
     headers: authHeaders(token),
+    signal,
   });
   return parseJson(response);
 }

@@ -1,24 +1,21 @@
 import {
   AlertCircle,
   ArrowLeft,
-  Bot,
   CheckCircle2,
-  CircleStop,
   FileText,
   History,
   Loader2,
   Play,
   RotateCcw,
-  Send,
-  User,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, RefObject } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
 import {
   ApiError,
   checkHealth,
   exportInterviewReport,
   getInterviewReport,
+  getInterviewSession,
   getMe,
   listInterviewSessions,
   login,
@@ -29,17 +26,23 @@ import {
 import { AppHeader } from "./components/AppHeader";
 import type { ConnectionState, View } from "./components/AppHeader";
 import { AuthPage } from "./pages/AuthPage";
+import { InterviewPage } from "./pages/InterviewPage";
 import { SetupPage } from "./pages/SetupPage";
 import type {
+  AnswerSubmission,
   AuthMode,
   ChatItem,
   CurrentTurn,
+  InterviewFinish,
   InterviewMode,
   InterviewReport,
+  InterviewSessionSnapshot,
   InterviewSessionSummary,
-  ResumeParseResult,
+  InterviewSync,
+  InterviewTurnMessage,
   ResumeUploadOutcome,
   ServerMessage,
+  SessionChatMessage,
   UserPublic,
 } from "./types";
 
@@ -60,6 +63,54 @@ const sampleJd = `岗位：AI 应用开发工程师
 const uid = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const AUTH_TOKEN_KEY = "ai-mock-auth-token";
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000] as const;
+const REPORT_DELAYS_MS = [1000, 2000, 4000] as const;
+const QUERY_TIMEOUT_MS = 8000;
+const CONNECT_TIMEOUT_MS = 12000;
+
+type Account = { token: string };
+
+type LiveInterview = {
+  id: string;
+  userId: string;
+  mode: InterviewMode;
+  jd: string;
+  title?: string;
+  resumeName?: string;
+  maxFollowUps: number;
+  messages: ChatItem[];
+  history: SessionChatMessage[];
+  turn: CurrentTurn | null;
+  draft: string;
+  draftPosition: number | null;
+  submission: AnswerSubmission | null;
+  connection: ConnectionState;
+  sync: InterviewSync;
+  status: string;
+  error: string;
+  finish: InterviewFinish;
+  stopSent: boolean;
+  endObserved: boolean;
+};
+
+type InterviewSocket = {
+  ws: WebSocket;
+  frame: InterviewTurnMessage | null;
+  sentAnswerId?: string;
+  lastSequence: number;
+};
+
+type LiveContext = {
+  account: Account;
+  interview: LiveInterview;
+  socket: InterviewSocket | null;
+  connectTimer?: number;
+  reconnectTimer?: number;
+  reconnectAttempts: number;
+  snapshotRequest: number;
+  reportTimer?: number;
+  reportAttempts: number;
+  checkingReport: boolean;
+};
 
 function validateResumeFile(file: File | null): string {
   if (!file) return "";
@@ -68,34 +119,62 @@ function validateResumeFile(file: File | null): string {
   return "";
 }
 
-function streamFollowUpMeta(questionIndex: number, followUpNumber: number) {
-  return `Follow-up for question ${questionIndex} #${followUpNumber}`;
+function createLiveInterview(
+  input: Pick<LiveInterview, "id" | "userId" | "mode" | "jd" | "maxFollowUps" | "resumeName" | "title">,
+  opening?: ChatItem,
+): LiveInterview {
+  return {
+    ...input,
+    messages: opening ? [opening] : [],
+    history: [],
+    turn: null,
+    draft: "",
+    draftPosition: null,
+    submission: null,
+    connection: "idle",
+    sync: "syncing",
+    status: "正在准备实时面试。",
+    error: "",
+    finish: "active",
+    stopSent: false,
+    endObserved: false,
+  };
 }
 
-function streamMessageMeta(payload: Extract<ServerMessage, { type: "stream_chunk" }>) {
-  return payload.kind === "follow_up"
-    ? streamFollowUpMeta(payload.question_index, payload.follow_up_number ?? 1)
-    : `Question ${payload.question_index}/${payload.total_questions} · ${difficultyName(
-        payload.difficulty,
-      )}`;
+function pendingAnswer(submission: AnswerSubmission | null): AnswerSubmission | null {
+  return submission && submission.phase !== "confirmed" && submission.phase !== "failed"
+    ? submission
+    : null;
 }
 
-function normalizeMessageContent(content: string) {
-  return content.trim().replace(/\s+/g, " ");
+function canSubmitAnswer(interview: LiveInterview): boolean {
+  return (
+    interview.connection === "open" &&
+    interview.sync === "ready" &&
+    interview.finish === "active" &&
+    interview.turn !== null &&
+    !pendingAnswer(interview.submission) &&
+    (!interview.draft.trim() || interview.draftPosition === interview.turn.position)
+  );
 }
 
-function appendInterviewerMessage(items: ChatItem[], nextItem: ChatItem) {
-  const previous = items[items.length - 1];
-  if (previous?.role !== "interviewer") return [...items, nextItem];
+function extendsHistory(previous: SessionChatMessage[], current: SessionChatMessage[]): boolean {
+  return previous.every((item, index) =>
+    item.role === current[index]?.role && item.content === current[index]?.content,
+  );
+}
 
-  const previousContent = normalizeMessageContent(previous.content);
-  const currentContent = normalizeMessageContent(nextItem.content);
-  const sameContent = previousContent === currentContent;
-  const completesStream =
-    previous.streaming && currentContent.length > 0 && currentContent.startsWith(previousContent);
-  if (!sameContent && !completesStream) return [...items, nextItem];
+function isInterviewReport(value: InterviewReport): boolean {
+  return Number.isFinite(value?.overall_score);
+}
 
-  return [...items.slice(0, -1), { ...nextItem, id: previous.id }];
+function definitelyRejected(message: string): boolean {
+  return (
+    message === "Answer cannot be empty" ||
+    message === "No interview question is ready yet. Please wait." ||
+    message === "The current question was just sent. Please answer after it is displayed." ||
+    /^Too many answers\. Please retry after \d+ seconds\.$/.test(message)
+  );
 }
 
 const modeName = (mode: InterviewMode) =>
@@ -123,7 +202,7 @@ const statusText = (stage: string, fallback: string) => {
     planning_questions: "正在规划个性化面试问题。",
     questions_planned: "个性化问题规划完成。",
     questions_ready: "问题已准备好，面试即将开始。",
-    resumed: "已恢复到当前面试进度。",
+    resumed: "正在读取已保存的面试进度。",
     waiting: "正在等待下一轮问题。",
     processing: "正在处理面试流程，请稍候。",
     evaluating: "正在结束面试并生成评估报告。",
@@ -151,37 +230,25 @@ export function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [resumeFile, setResumeFile] = useState<File | null>(null);
   const [resumeOutcome, setResumeOutcome] = useState<ResumeUploadOutcome | null>(null);
-  const [resume, setResume] = useState<ResumeParseResult | null>(null);
   const [sessionId, setSessionId] = useState("");
   const [historyItems, setHistoryItems] = useState<InterviewSessionSummary[]>([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
-  const [messages, setMessages] = useState<ChatItem[]>([]);
-  const [currentTurn, setCurrentTurn] = useState<CurrentTurn | null>(null);
-  const [answer, setAnswer] = useState("");
-  const [status, setStatus] = useState("填写 JD，可选上传简历后开始模拟面试。");
-  const [stage, setStage] = useState("ready");
-  const [error, setError] = useState("");
+  const [live, setLive] = useState<LiveInterview | null>(null);
   const [setupError, setSetupError] = useState("");
   const [isStarting, setIsStarting] = useState(false);
-  const [isAwaitingAnswer, setIsAwaitingAnswer] = useState(false);
-  const [connection, setConnection] = useState<ConnectionState>("idle");
   const [report, setReport] = useState<InterviewReport | null>(null);
   const [health, setHealth] = useState<{ status: string; model?: string; debug?: boolean } | null>(
     null,
   );
 
-  const socketRef = useRef<WebSocket | null>(null);
-  const accountRef = useRef({ token: authToken });
-  const authSubmitRef = useRef<{ token: string } | null>(null);
+  const accountRef = useRef<Account>({ token: authToken });
+  const authSubmitRef = useRef<Account | null>(null);
   const startPendingRef = useRef(false);
   const navigationRef = useRef(0);
   const historyRequestRef = useRef(0);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const reconnectAttemptsRef = useRef(0);
-  const reconnectEnabledRef = useRef(false);
-  const transcriptRef = useRef<HTMLDivElement | null>(null);
-  const lastEventSequenceRef = useRef(0);
+  const liveSessionsRef = useRef(new Map<string, LiveInterview>());
+  const liveContextRef = useRef<LiveContext | null>(null);
 
   useEffect(() => {
     checkHealth().then(setHealth).catch(() => setHealth(null));
@@ -226,14 +293,7 @@ export function App() {
   }, [authToken, authRetry]);
 
   useEffect(() => {
-    transcriptRef.current?.scrollTo({
-      top: transcriptRef.current.scrollHeight,
-      behavior: "smooth",
-    });
-  }, [messages, status]);
-
-  useEffect(() => {
-    return () => closeSocket();
+    return () => closeSocket(false);
   }, []);
 
   const resumeFileError = validateResumeFile(resumeFile);
@@ -313,28 +373,6 @@ export function App() {
     setView(nextView);
   }
 
-  function clearReconnectTimer() {
-    if (reconnectTimerRef.current !== null) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-  }
-
-  function disableAutoReconnect() {
-    reconnectEnabledRef.current = false;
-    reconnectAttemptsRef.current = 0;
-    clearReconnectTimer();
-  }
-
-  function closeSocket() {
-    disableAutoReconnect();
-    const socket = socketRef.current;
-    socketRef.current = null;
-    if (socket && socket.readyState < WebSocket.CLOSING) {
-      socket.close(1000, "client navigation");
-    }
-  }
-
   function handleLogout() {
     accountRef.current = { token: "" };
     authSubmitRef.current = null;
@@ -361,6 +399,7 @@ export function App() {
     setHistoryItems([]);
     setHistoryError("");
     setIsHistoryLoading(false);
+    liveSessionsRef.current.clear();
     resetAll();
   }
 
@@ -373,14 +412,12 @@ export function App() {
 
   async function handleStart() {
     const account = accountRef.current;
-    if (!canStart || startPendingRef.current || account.token !== authToken) return;
+    if (!currentUser || !canStart || startPendingRef.current || account.token !== authToken) return;
     const navigation = navigationRef.current;
     startPendingRef.current = true;
     setIsStarting(true);
     setResumeOutcome(null);
     setSetupError("");
-    setError("");
-    setStatus(resumeFile ? "正在上传并解析简历，请稍候。" : "正在创建面试会话。");
     try {
       const response = await startInterview({
         jdText: jdText.trim(),
@@ -396,13 +433,6 @@ export function App() {
       if (resumeFile && response.resume) {
         setResumeOutcome({ status: "parsed", result: response.resume });
       }
-      setSessionId(response.session_id);
-      lastEventSequenceRef.current = 0;
-      setMode(response.mode);
-      setResume(response.resume ?? null);
-      setCurrentTurn(null);
-      setAnswer("");
-      setIsAwaitingAnswer(false);
       setReport(null);
       const opening: ChatItem = {
         id: uid(),
@@ -416,9 +446,16 @@ export function App() {
       if (warnings?.length) {
         opening.content += `\n简历解析提示：\n${warnings.join("\n")}`;
       }
-      setMessages([opening]);
-      navigateTo("interview");
-      connectSocket(response.session_id);
+      activateInterview(
+        createLiveInterview({
+          id: response.session_id,
+          userId: currentUser.id,
+          mode: response.mode,
+          jd: jdText.trim(),
+          maxFollowUps,
+          resumeName: response.resume?.metadata?.file_name || resumeFile?.name,
+        }, opening),
+      );
       void loadHistory();
     } catch (err) {
       if (accountRef.current !== account || navigationRef.current !== navigation) return;
@@ -436,85 +473,416 @@ export function App() {
     }
   }
 
-  function scheduleReconnect(id: string) {
-    if (
-      !reconnectEnabledRef.current ||
-      reconnectTimerRef.current !== null ||
-      reconnectAttemptsRef.current >= RECONNECT_DELAYS_MS.length
-    ) {
-      if (
-        reconnectEnabledRef.current &&
-        reconnectAttemptsRef.current >= RECONNECT_DELAYS_MS.length
-      ) {
-        setConnection("error");
-        setStatus("自动重连失败，请点击“重连”继续当前面试。");
-      }
+
+  function isActive(context: LiveContext): boolean {
+    return liveContextRef.current === context && accountRef.current === context.account;
+  }
+
+  function publishInterview(context: LiveContext) {
+    if (isActive(context)) setLive({ ...context.interview });
+  }
+
+  function markAnswerUncertain(interview: LiveInterview) {
+    const pending = pendingAnswer(interview.submission);
+    if (pending) interview.submission = { ...pending, phase: "uncertain" };
+  }
+
+  function closeSocket(clearView = true) {
+    const context = liveContextRef.current;
+    liveContextRef.current = null;
+    if (context) {
+      window.clearTimeout(context.connectTimer);
+      window.clearTimeout(context.reconnectTimer);
+      window.clearTimeout(context.reportTimer);
+      markAnswerUncertain(context.interview);
+      context.interview.connection = "closed";
+      context.interview.sync = "syncing";
+      const ws = context.socket?.ws;
+      if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, "client navigation");
+    }
+    if (clearView) setLive(null);
+  }
+
+  function activateInterview(interview: LiveInterview) {
+    const account = accountRef.current;
+    if (!authToken || account.token !== authToken || currentUser?.id !== interview.userId) return;
+    closeSocket();
+    const context: LiveContext = {
+      account,
+      interview,
+      socket: null,
+      reconnectAttempts: 0,
+      snapshotRequest: 0,
+      reportAttempts: 0,
+      checkingReport: false,
+    };
+    liveSessionsRef.current.set(interview.id, interview);
+    liveContextRef.current = context;
+    navigateTo("interview");
+    publishInterview(context);
+    if (interview.finish === "active") connectSocket(context);
+    else if (interview.finish !== "ready" && interview.finish !== "no-report") void checkReport(context);
+  }
+
+  function scheduleReconnect(context: LiveContext) {
+    if (!isActive(context) || context.interview.finish !== "active" || context.reconnectTimer !== undefined) return;
+    const delay = RECONNECT_DELAYS_MS[context.reconnectAttempts];
+    if (delay === undefined) {
+      if (context.interview.connection !== "open") context.interview.connection = "error";
+      context.interview.status = "自动重连次数已用完，可手动重连或核对会话。";
+      publishInterview(context);
       return;
     }
-
-    const attempt = reconnectAttemptsRef.current;
-    const delay = RECONNECT_DELAYS_MS[attempt];
-    reconnectAttemptsRef.current += 1;
-
-    setConnection("connecting");
-    setStatus(`连接中断，将在 ${delay / 1000}s 后自动重连（第 ${attempt + 1} 次）。`);
-
-    reconnectTimerRef.current = window.setTimeout(() => {
-      reconnectTimerRef.current = null;
-      connectSocket(id, { resetAttempts: false });
+    context.reconnectAttempts += 1;
+    context.reconnectTimer = window.setTimeout(() => {
+      context.reconnectTimer = undefined;
+      connectSocket(context);
     }, delay);
   }
 
-  function connectSocket(
-    id = sessionId,
-    options: { resetAttempts?: boolean } = { resetAttempts: true },
-  ) {
-    const account = accountRef.current;
-    if (!id || !authToken || account.token !== authToken) return;
-
-    if (options.resetAttempts) {
-      reconnectAttemptsRef.current = 0;
+  function connectSocket(context: LiveContext) {
+    if (!isActive(context) || context.interview.finish !== "active") return;
+    const interview = context.interview;
+    const priorSocket = context.socket?.ws;
+    context.socket = null;
+    context.snapshotRequest += 1;
+    window.clearTimeout(context.connectTimer);
+    window.clearTimeout(context.reconnectTimer);
+    context.reconnectTimer = undefined;
+    if (priorSocket && priorSocket.readyState < WebSocket.CLOSING) {
+      markAnswerUncertain(interview);
+      priorSocket.close(1000, "reconnecting");
     }
 
-    reconnectEnabledRef.current = true;
-    clearReconnectTimer();
+    interview.connection = "connecting";
+    interview.sync = "syncing";
+    interview.status = "正在连接实时面试。";
+    interview.error = "";
+    publishInterview(context);
 
-    const previousSocket = socketRef.current;
-    if (previousSocket && previousSocket.readyState < WebSocket.CLOSING) {
-      previousSocket.close(1000, "reconnecting");
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(websocketUrl(interview.id, context.account.token));
+    } catch {
+      interview.connection = "error";
+      interview.error = "无法打开实时连接，请重连或核对会话。";
+      void verifySession(context);
+      scheduleReconnect(context);
+      publishInterview(context);
+      return;
     }
-    setConnection("connecting");
-    setStatus("正在连接实时面试通道。");
-    const ws = new WebSocket(websocketUrl(id, authToken));
-    socketRef.current = ws;
+
+    const socket: InterviewSocket = { ws, frame: null, lastSequence: 0 };
+    context.socket = socket;
+    const isCurrent = () => isActive(context) && context.socket === socket;
+    context.connectTimer = window.setTimeout(() => {
+      if (isCurrent() && ws.readyState === WebSocket.CONNECTING) ws.close();
+    }, CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => {
-      if (socketRef.current !== ws || accountRef.current !== account) return;
-      reconnectAttemptsRef.current = 0;
-      setError("");
-      setConnection("open");
-      setStatus("连接成功，面试官正在准备第一轮问题。");
+      if (!isCurrent()) return;
+      window.clearTimeout(context.connectTimer);
+      interview.connection = "open";
+      interview.status = "正在同步会话。";
+      publishInterview(context);
+      void verifySession(context);
     };
-
     ws.onmessage = (event) => {
-      if (socketRef.current !== ws || accountRef.current !== account) return;
-      const payload = JSON.parse(event.data) as ServerMessage;
-      handleServerMessage(payload);
+      if (!isCurrent()) return;
+      let payload: ServerMessage;
+      try {
+        payload = JSON.parse(event.data) as ServerMessage;
+      } catch {
+        interview.error = "实时连接返回了无法读取的消息。";
+        publishInterview(context);
+        return;
+      }
+      handleServerMessage(context, socket, payload);
     };
-
     ws.onerror = () => {
-      if (socketRef.current !== ws || accountRef.current !== account) return;
-      setConnection("error");
-      setError("WebSocket 连接异常，请稍后重连或检查后端服务。");
+      if (!isCurrent()) return;
+      markAnswerUncertain(interview);
+      interview.connection = "error";
+      interview.sync = "blocked";
+      interview.error = "实时连接异常。";
+      publishInterview(context);
     };
-
-    ws.onclose = () => {
-      if (socketRef.current !== ws || accountRef.current !== account) return;
-
-      socketRef.current = null;
-      setConnection((prev) => (prev === "error" ? "error" : "closed"));
-      scheduleReconnect(id);
+    ws.onclose = (event) => {
+      if (!isCurrent()) return;
+      window.clearTimeout(context.connectTimer);
+      markAnswerUncertain(interview);
+      interview.connection = "closed";
+      interview.sync = "syncing";
+      interview.status = "连接中断，正在核对会话。";
+      publishInterview(context);
+      if (interview.finish !== "active") {
+        void checkReport(context);
+      } else {
+        void verifySession(context);
+        if (![4401, 4403, 4004].includes(event.code)) scheduleReconnect(context);
+      }
     };
+  }
+
+  async function readOwnedSession(context: LiveContext): Promise<InterviewSessionSnapshot> {
+    const { account, interview } = context;
+    const snapshot = await getInterviewSession(account.token, interview.id, AbortSignal.timeout(QUERY_TIMEOUT_MS));
+    if (snapshot.session_id !== interview.id || snapshot.user_id !== interview.userId) {
+      throw new ApiError("会话归属无法核实。", 403);
+    }
+    if (
+      !Array.isArray(snapshot.conversation_history) ||
+      !Number.isInteger(snapshot.current_question_index) ||
+      !Number.isInteger(snapshot.follow_up_count)
+    ) {
+      throw new Error("服务返回的会话位置不完整。");
+    }
+    return snapshot;
+  }
+
+  function updateConfiguration(interview: LiveInterview, snapshot: InterviewSessionSnapshot) {
+    interview.jd = snapshot.jd_text;
+    interview.maxFollowUps = snapshot.max_follow_ups;
+  }
+
+  function mergeTranscript(interview: LiveInterview, history: SessionChatMessage[], turn?: CurrentTurn) {
+    const messagesById = new Map(interview.messages.map((message) => [message.id, message]));
+    const opening = interview.messages.filter((message) => !message.id.startsWith("conversation-"));
+    const messages = history.map((message, position): ChatItem => {
+      const id = "conversation-" + position;
+      const current = turn?.position === position ? turn : undefined;
+      const meta = current
+        ? [
+            "第 " + current.questionIndex + " 题",
+            current.followUpNumber ? "追问 " + current.followUpNumber : "",
+            difficultyName(current.difficulty),
+          ].filter(Boolean).join(" · ")
+        : messagesById.get(id)?.meta;
+      return { ...message, id, meta };
+    });
+    interview.history = history;
+    interview.messages = [...opening, ...messages];
+  }
+
+  function confirmFromHistory(interview: LiveInterview, snapshot: InterviewSessionSnapshot) {
+    const pending = pendingAnswer(interview.submission);
+    if (!pending || pending.userId !== interview.userId || pending.sessionId !== interview.id) return;
+
+    // The session history is append-only. Require the candidate entry immediately
+    // after the previously verified prompt and evidence that the graph has advanced.
+    const history = snapshot.conversation_history;
+    const reply = history[pending.turn.position + 1];
+    const advanced =
+      snapshot.status === "completed" ||
+      (snapshot.status === "interviewing" &&
+        history.length > pending.turn.position + 2 &&
+        history[history.length - 1]?.role === "interviewer");
+    if (advanced && reply?.role === "candidate" && reply.content === pending.originalText.trim()) {
+      interview.submission = { ...pending, phase: "confirmed" };
+    }
+  }
+
+  async function verifySession(context: LiveContext) {
+    if (!isActive(context) || context.interview.finish !== "active") return;
+    const requestId = ++context.snapshotRequest;
+    const socket = context.socket;
+    const interview = context.interview;
+    try {
+      const snapshot = await readOwnedSession(context);
+      if (!isActive(context) || context.snapshotRequest !== requestId || interview.finish !== "active") return;
+      updateConfiguration(interview, snapshot);
+      if (snapshot.status === "completed") {
+        interview.endObserved = true;
+        interview.finish = "waiting";
+        interview.status = "面试已结束，正在查询评估报告。";
+        publishInterview(context);
+        void checkReport(context, snapshot);
+        return;
+      }
+      if (snapshot.status === "failed") {
+        markAnswerUncertain(interview);
+        interview.sync = "blocked";
+        interview.error = "会话处理失败，暂时无法恢复作答。";
+        publishInterview(context);
+        return;
+      }
+
+      const history = snapshot.conversation_history;
+      if (!extendsHistory(interview.history, history)) {
+        markAnswerUncertain(interview);
+        interview.sync = "blocked";
+        interview.error = "会话记录与此前核实的位置不一致，请重新核对。";
+        publishInterview(context);
+        return;
+      }
+
+      const pending = pendingAnswer(interview.submission);
+      confirmFromHistory(interview, snapshot);
+      const position = history.length - 1;
+      const last = history[position];
+      const frame = socket?.frame;
+      const frameMatches =
+        snapshot.status === "interviewing" &&
+        frame &&
+        last?.role === "interviewer" &&
+        frame.question_index === snapshot.current_question_index + 1 &&
+        (frame.type === "follow_up" ? frame.follow_up_number : 0) === snapshot.follow_up_count &&
+        frame.content === last.content;
+      const socketOpen = socket?.ws.readyState === WebSocket.OPEN;
+      if (!frameMatches || !socketOpen) {
+        if (pending && !pendingAnswer(interview.submission)) mergeTranscript(interview, history);
+        interview.sync = frame ? "blocked" : "syncing";
+        if (frame && snapshot.status === "interviewing" && socketOpen) {
+          interview.error = "会话位置与实时题目未对齐，正在等待重新同步。";
+          scheduleReconnect(context);
+        }
+        publishInterview(context);
+        return;
+      }
+
+      if (pendingAnswer(interview.submission)) {
+        markAnswerUncertain(interview);
+        interview.sync = "blocked";
+        interview.status = "答案仍待确认，可再次核对会话。";
+        publishInterview(context);
+        return;
+      }
+
+      const previous = interview.turn;
+      const sameQuestion =
+        frame.type === "follow_up" &&
+        previous?.questionIndex === frame.question_index &&
+        (position === previous.position ||
+          (position === previous.position + 2 && frame.follow_up_number === previous.followUpNumber + 1));
+      const turn: CurrentTurn = {
+        position,
+        questionIndex: frame.question_index,
+        followUpNumber: frame.type === "follow_up" ? frame.follow_up_number : 0,
+        totalQuestions: frame.type === "question" ? frame.total_questions : sameQuestion ? previous.totalQuestions : undefined,
+        skillTags: frame.type === "question" ? frame.skill_tags : sameQuestion ? previous.skillTags : undefined,
+        difficulty: frame.type === "question" ? frame.difficulty : sameQuestion ? previous.difficulty : undefined,
+      };
+      interview.turn = turn;
+      mergeTranscript(interview, history, turn);
+      interview.sync = "ready";
+      interview.status = turn.followUpNumber ? "请作答当前追问。" : "请作答当前问题。";
+      if (interview.submission?.phase !== "failed" || interview.submission.turn.position !== turn.position) {
+        interview.error = "";
+      }
+      context.reconnectAttempts = 0;
+      window.clearTimeout(context.reconnectTimer);
+      context.reconnectTimer = undefined;
+      publishInterview(context);
+    } catch (err) {
+      if (!isActive(context) || context.snapshotRequest !== requestId || interview.finish !== "active") return;
+      markAnswerUncertain(interview);
+      interview.sync = "blocked";
+      interview.status = "尚未同步会话。";
+      interview.error = err instanceof Error ? err.message : "无法核对会话。";
+      publishInterview(context);
+    }
+  }
+
+  function scheduleReportCheck(context: LiveContext) {
+    if (!isActive(context) || context.reportTimer !== undefined || context.reportAttempts > REPORT_DELAYS_MS.length) return;
+    const delay = REPORT_DELAYS_MS[Math.max(0, context.reportAttempts - 1)];
+    context.reportTimer = window.setTimeout(() => {
+      context.reportTimer = undefined;
+      void checkReport(context);
+    }, delay);
+  }
+
+  function showReport(context: LiveContext, data: InterviewReport) {
+    if (!isActive(context)) return;
+    context.interview.finish = "ready";
+    context.interview.status = "评估报告已生成。";
+    context.interview.error = "";
+    setSessionId(context.interview.id);
+    setMode(context.interview.mode);
+    setReport(data);
+    closeSocket();
+    navigateTo("report");
+    void loadHistory();
+  }
+
+  async function checkReport(context: LiveContext, knownSnapshot?: InterviewSessionSnapshot) {
+    const interview = context.interview;
+    if (!isActive(context) || context.checkingReport || interview.finish === "ready" || interview.finish === "no-report") return;
+    if (context.reportAttempts > REPORT_DELAYS_MS.length) return;
+    context.checkingReport = true;
+    context.reportAttempts += 1;
+    window.clearTimeout(context.reportTimer);
+    window.clearTimeout(context.reconnectTimer);
+    context.reportTimer = undefined;
+    context.reconnectTimer = undefined;
+    let retry = true;
+    try {
+      const snapshot = knownSnapshot ?? await readOwnedSession(context);
+      if (!isActive(context)) return;
+      updateConfiguration(interview, snapshot);
+      if (snapshot.status !== "completed") {
+        if (snapshot.status === "failed") throw new Error("会话处理失败，尚无法取得评估报告。");
+        interview.finish = interview.endObserved ? "waiting" : "ending";
+        interview.status = interview.endObserved ? "评估报告仍在等待确认。" : "面试结束尚未确认。";
+        interview.error = "";
+        return;
+      }
+
+      interview.endObserved = true;
+      if (extendsHistory(interview.history, snapshot.conversation_history)) {
+        confirmFromHistory(interview, snapshot);
+        if (snapshot.conversation_history.length) mergeTranscript(interview, snapshot.conversation_history);
+      }
+      interview.finish = "waiting";
+      interview.status = "正在查询评估报告。";
+      interview.error = "";
+      publishInterview(context);
+
+      try {
+        const data = await getInterviewReport(context.account.token, interview.id, AbortSignal.timeout(QUERY_TIMEOUT_MS));
+        if (!isActive(context)) return;
+        if (!isInterviewReport(data)) throw new Error("服务返回的评估报告不完整。");
+        showReport(context, data);
+      } catch (err) {
+        if (!isActive(context)) return;
+        if (err instanceof ApiError && err.status === 404 && err.message === "Report not found") {
+          interview.finish = "no-report";
+          interview.status = "面试已结束，暂无评估报告";
+          const ws = context.socket?.ws;
+          context.socket = null;
+          if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, "interview completed");
+          interview.connection = "closed";
+          retry = false;
+          void loadHistory();
+          return;
+        }
+        throw err;
+      }
+    } catch (err) {
+      if (!isActive(context)) return;
+      const network = err instanceof ApiError && err.status === null;
+      interview.finish = network ? "network-error" : "query-failed";
+      interview.status = network ? "网络异常，暂时无法查询报告。" : "查询评估报告失败。";
+      interview.error = err instanceof Error ? err.message : "请稍后重新查询。";
+      retry = !(err instanceof ApiError && (err.status === 401 || err.status === 403));
+    } finally {
+      context.checkingReport = false;
+      if (isActive(context)) {
+        publishInterview(context);
+        if (retry) scheduleReportCheck(context);
+      }
+    }
+  }
+
+  function checkCurrentInterview() {
+    const context = liveContextRef.current;
+    if (!context || !isActive(context)) return;
+    if (context.interview.finish === "active") {
+      void verifySession(context);
+    } else if (!context.checkingReport) {
+      context.reportAttempts = 0;
+      void checkReport(context);
+    }
   }
 
   async function openHistoryView() {
@@ -527,16 +895,13 @@ export function App() {
     const account = accountRef.current;
     if (!authToken || account.token !== authToken) return;
     const navigation = ++navigationRef.current;
-    setError("");
     try {
       const data = await getInterviewReport(authToken, item.session_id);
       if (accountRef.current !== account || navigationRef.current !== navigation) return;
       closeSocket();
       setSessionId(item.session_id);
       setMode(item.mode);
-      setMessages([]);
       setReport(data);
-      setConnection("idle");
       navigateTo("report");
     } catch (err) {
       if (accountRef.current === account && navigationRef.current === navigation) {
@@ -548,7 +913,6 @@ export function App() {
   async function downloadReport(sessionId: string, format: "markdown" | "pdf") {
     const account = accountRef.current;
     if (!authToken || account.token !== authToken) return;
-    setError("");
     setHistoryError("");
     try {
       const blob = await exportInterviewReport(authToken, sessionId, format);
@@ -561,288 +925,188 @@ export function App() {
     } catch (err) {
       if (accountRef.current !== account) return;
       const message = err instanceof Error ? err.message : "导出报告失败。";
-      setError(message);
       setHistoryError(message);
     }
   }
 
+
   function resumeHistoricalInterview(item: InterviewSessionSummary) {
-    closeSocket();
-    setSessionId(item.session_id);
-    lastEventSequenceRef.current = 0;
-    setMode(item.mode);
-    setResume(null);
-    setMessages([
-      {
-        id: uid(),
-        role: "system",
-        content: "正在恢复历史面试，会从后端 checkpoint 读取当前进度。",
-      },
-    ]);
-    setCurrentTurn(null);
-    setAnswer("");
-    setReport(null);
-    setError("");
-    setStatus("正在恢复历史面试。");
-    setStage("resuming");
-    navigateTo("interview");
-    connectSocket(item.session_id);
+    if (!currentUser) return;
+    const previous = liveSessionsRef.current.get(item.session_id);
+    activateInterview(previous ?? createLiveInterview({
+      id: item.session_id,
+      userId: currentUser.id,
+      mode: item.mode,
+      jd: item.jd_preview,
+      title: item.title,
+      maxFollowUps: item.max_follow_ups,
+    }));
   }
 
-  function handleServerMessage(payload: ServerMessage) {
-    const sequence = "sequence" in payload ? payload.sequence : null;
-    if (sequence != null) {
-      if (sequence <= lastEventSequenceRef.current) {
-        return;
-      }
-      lastEventSequenceRef.current = sequence;
-    }
-
+  function handleServerMessage(context: LiveContext, socket: InterviewSocket, payload: ServerMessage) {
+    const interview = context.interview;
     if (payload.type === "status") {
-      setStage(payload.stage);
-      setStatus(statusText(payload.stage, payload.message));
-      return;
-    }
-
-    if (payload.type === "stream_chunk") {
-      const streamMeta = streamMessageMeta(payload);
-
-      if (payload.event === "start") {
-        setIsAwaitingAnswer(false);
-        setStage("generating_question");
-        setCurrentTurn({
-          questionIndex: payload.question_index,
-          totalQuestions: payload.total_questions,
-          skillTags: payload.skill_tags,
-          difficulty: payload.difficulty,
-          followUpNumber: payload.follow_up_number ?? undefined,
-        });
-        setStatus(
-          payload.kind === "follow_up"
-            ? "正在生成追问，请稍候。"
-            : "正在生成面试问题，请稍候。",
-        );
-        setMessages((items) => {
-          const existing = items.some((item) => item.id === payload.stream_id);
-          if (existing) {
-            return items.map((item) =>
-              item.id === payload.stream_id
-                ? { ...item, streaming: true, meta: streamMeta }
-                : item,
-            );
-          }
-          return [
-            ...items,
-            {
-              id: payload.stream_id,
-              role: "interviewer",
-              content: "",
-              streaming: true,
-              meta: streamMeta,
-            },
-          ];
-        });
-        return;
+      if (typeof payload.sequence === "number") {
+        if (payload.sequence <= socket.lastSequence) return;
+        socket.lastSequence = payload.sequence;
       }
-
-      if (payload.event === "delta") {
-        setMessages((items) => {
-          const existing = items.some((item) => item.id === payload.stream_id);
-          if (existing) {
-            return items.map((item) =>
-              item.id === payload.stream_id
-                ? { ...item, content: item.content + payload.chunk }
-                : item,
-            );
-          }
-          return [
-            ...items,
-            {
-              id: payload.stream_id,
-              role: "interviewer",
-              content: payload.chunk,
-              streaming: true,
-              meta: streamMeta,
-            },
-          ];
-        });
-        return;
+      if (payload.stage === "pong") return;
+      const pending = pendingAnswer(interview.submission);
+      if (payload.stage === "processing" && pending?.phase === "sending" && socket.sentAnswerId === pending.answerId) {
+        interview.submission = { ...pending, phase: "processing" };
       }
-
-      setIsAwaitingAnswer(true);
-      setStage("awaiting_answer");
-      setStatus(
-        payload.kind === "follow_up"
-          ? "追问已生成，请继续作答。"
-          : "问题已生成，请作答。",
-      );
-      setMessages((items) => {
-        const existing = items.some((item) => item.id === payload.stream_id);
-        if (existing) {
-          return items.map((item) =>
-            item.id === payload.stream_id
-              ? {
-                  ...item,
-                  content: payload.content || item.content,
-                  streaming: false,
-                  meta: streamMeta,
-                }
-              : item,
-          );
-        }
-        return [
-          ...items,
-          {
-            id: payload.stream_id,
-            role: "interviewer",
-            content: payload.content,
-            streaming: false,
-            meta: streamMeta,
-          },
-        ];
-      });
+      if (interview.finish === "active" && (interview.sync !== "ready" || pending)) {
+        interview.status = statusText(payload.stage, payload.message);
+      }
+      publishInterview(context);
       return;
     }
 
-    if (payload.type === "question") {
-      setIsAwaitingAnswer(true);
-      setStage("awaiting_answer");
-      setCurrentTurn({
-        questionIndex: payload.question_index,
-        totalQuestions: payload.total_questions,
-        skillTags: payload.skill_tags,
-        difficulty: payload.difficulty,
-      });
-      setStatus("请作答当前问题。");
-      setMessages((items) =>
-        appendInterviewerMessage(items, {
-          id: uid(),
-          role: "interviewer",
-          content: payload.content,
-          streaming: false,
-          meta: `第 ${payload.question_index}/${payload.total_questions} 题 · ${difficultyName(
-            payload.difficulty,
-          )}`,
-        }),
-      );
-      return;
-    }
-
-    if (payload.type === "follow_up") {
-      setIsAwaitingAnswer(true);
-      setStage("awaiting_answer");
-      setCurrentTurn({
-        questionIndex: payload.question_index,
-        followUpNumber: payload.follow_up_number,
-      });
-      setStatus("面试官正在追问，请继续补充回答。");
-      const streamMeta = streamFollowUpMeta(payload.question_index, payload.follow_up_number);
-      const meta = `第 ${payload.question_index} 题追问 · 第 ${payload.follow_up_number} 次`;
-      const nextItem: ChatItem = {
-        id: uid(),
-        role: "interviewer",
-        content: payload.content,
-        streaming: false,
-        meta,
-      };
-      setMessages((items) => {
-        for (let index = items.length - 1; index >= 0; index -= 1) {
-          const item = items[index];
-          if (item.role === "candidate") break;
-          if (item.role !== "interviewer" || (item.meta !== streamMeta && item.meta !== meta)) {
-            continue;
-          }
-
-          const updatedItems = [...items];
-          updatedItems[index] = {
-            ...nextItem,
-            id: item.id,
-            content: nextItem.content || item.content,
-          };
-          return updatedItems;
-        }
-        return [...items, nextItem];
-      });
+    if (payload.type === "question" || payload.type === "follow_up") {
+      socket.frame = payload;
+      if (interview.finish === "active") {
+        interview.sync = "syncing";
+        interview.status = "正在核对当前题目。";
+        publishInterview(context);
+        void verifySession(context);
+      }
       return;
     }
 
     if (payload.type === "interview_end") {
-      setIsAwaitingAnswer(false);
-      setStatus("面试已结束，正在整理评估报告。");
-      setStage("evaluating");
+      if (interview.endObserved) return;
+      interview.endObserved = true;
+      interview.finish = "waiting";
+      interview.status = "面试已结束，正在等待评估报告。";
+      interview.error = "";
+      publishInterview(context);
+      void checkReport(context);
       return;
     }
 
     if (payload.type === "report") {
-      disableAutoReconnect();
-      setReport(payload.data);
-      setStatus("报告已生成。");
-      setStage("completed");
-      navigateTo("report");
-      void loadHistory();
+      if (isInterviewReport(payload.data)) {
+        showReport(context, payload.data);
+      } else {
+        interview.endObserved = true;
+        interview.finish = "waiting";
+        interview.status = "正在核对评估报告。";
+        publishInterview(context);
+        void checkReport(context);
+      }
       return;
     }
 
     if (payload.type === "error") {
-      setError(payload.message);
-      setStatus("处理过程中出现错误，请查看提示后重试。");
+      const pending = pendingAnswer(interview.submission);
+      interview.error = payload.message;
+      if (pending && socket.sentAnswerId === pending.answerId && definitelyRejected(payload.message)) {
+        restoreRejectedAnswer(interview, pending);
+      } else if (pending) {
+        markAnswerUncertain(interview);
+        interview.sync = "blocked";
+        void verifySession(context);
+      }
+      if (interview.finish !== "active") void checkReport(context);
+      publishInterview(context);
     }
+  }
+
+  function restoreRejectedAnswer(interview: LiveInterview, pending: AnswerSubmission) {
+    interview.submission = { ...pending, phase: "failed" };
+    interview.draft = pending.originalText;
+    interview.draftPosition = pending.turn.position;
+    interview.status = "回答未发送或已被明确拒绝，原文已恢复。";
+  }
+
+  function updateAnswerDraft(value: string) {
+    const context = liveContextRef.current;
+    if (!context || !isActive(context) || pendingAnswer(context.interview.submission)) return;
+    const interview = context.interview;
+    interview.draft = value;
+    interview.draftPosition = interview.turn?.position ?? null;
+    publishInterview(context);
   }
 
   function submitAnswer(event: FormEvent) {
     event.preventDefault();
-    const content = answer.trim();
-    if (!content || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-    socketRef.current.send(
-      JSON.stringify({
-        type: "answer",
-        content,
-        answer_id: uid(),
-      }),
-    );
-    setMessages((items) => [...items, { id: uid(), role: "candidate", content }]);
-    setAnswer("");
-    setIsAwaitingAnswer(false);
-    setStatus("已提交回答，正在评估。");
-    setStage("processing");
+    const context = liveContextRef.current;
+    if (!context || !isActive(context)) return;
+    const { interview, socket } = context;
+    const content = interview.draft.trim();
+    if (!canSubmitAnswer(interview) || !interview.turn || !content || !socket) return;
+    if (socket.ws.readyState !== WebSocket.OPEN) return;
+
+    const pending: AnswerSubmission = {
+      phase: "sending",
+      userId: interview.userId,
+      sessionId: interview.id,
+      turn: interview.turn,
+      answerId: uid(),
+      originalText: interview.draft,
+    };
+    interview.submission = pending;
+    interview.draft = "";
+    interview.draftPosition = null;
+    interview.status = "正在发送回答，等待服务端处理。";
+    interview.error = "";
+    socket.sentAnswerId = pending.answerId;
+    try {
+      socket.ws.send(JSON.stringify({ type: "answer", content, answer_id: pending.answerId }));
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "InvalidStateError") {
+        restoreRejectedAnswer(interview, pending);
+      } else {
+        markAnswerUncertain(interview);
+        interview.sync = "blocked";
+        interview.error = "无法确认回答是否发送，请核对会话。";
+      }
+    }
+    publishInterview(context);
   }
 
   function stopInterview() {
-    if (socketRef.current?.readyState === WebSocket.OPEN) {
-      socketRef.current.send(JSON.stringify({ type: "stop" }));
-      setStatus("正在提前结束面试并生成阶段性报告。");
-      setIsAwaitingAnswer(false);
+    const context = liveContextRef.current;
+    if (!context || !isActive(context)) return;
+    const { interview, socket } = context;
+    if (interview.finish !== "active" || interview.stopSent || interview.sync !== "ready") return;
+    if (socket?.ws.readyState !== WebSocket.OPEN) return;
+    interview.stopSent = true;
+    interview.finish = "submitting";
+    interview.status = "正在发送结束请求。";
+    interview.error = "";
+    publishInterview(context);
+    try {
+      socket.ws.send(JSON.stringify({ type: "stop" }));
+      interview.finish = "ending";
+      interview.status = "正在结束面试。";
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "InvalidStateError") {
+        interview.stopSent = false;
+        interview.finish = "active";
+        interview.error = "结束请求未发送，请在连接恢复后重试。";
+      } else {
+        interview.finish = "ending";
+        interview.status = "结束请求结果待确认。";
+      }
     }
+    publishInterview(context);
+    if (interview.stopSent) scheduleReportCheck(context);
   }
 
   function resetAll() {
     closeSocket();
     navigateTo("setup");
-    lastEventSequenceRef.current = 0;
     setSessionId("");
-    setMessages([]);
-    setCurrentTurn(null);
-    setAnswer("");
-    setIsAwaitingAnswer(false);
-    setStatus("填写 JD，可选上传简历后开始模拟面试。");
-    setStage("ready");
-    setError("");
     setReport(null);
-    setResume(null);
-    setConnection("idle");
   }
 
-  const progress = useMemo(() => {
-    if (!currentTurn?.questionIndex || !currentTurn.totalQuestions) return 0;
-    return Math.round((currentTurn.questionIndex / currentTurn.totalQuestions) * 100);
-  }, [currentTurn]);
-
   return (
-    <main className="app-shell">
+    <main className={view === "interview" ? "app-shell live-shell" : "app-shell"}>
       <AppHeader
         currentUser={currentUser}
         view={view}
-        connection={connection}
+        connection={live?.connection ?? "idle"}
         health={health}
         navigationDisabled={isStarting}
         onBrandClick={resetAll}
@@ -897,25 +1161,35 @@ export function App() {
         />
       )}
 
-      {currentUser && view === "interview" && (
+      {currentUser && view === "interview" && live && (
         <InterviewPage
-          mode={mode}
-          sessionId={sessionId}
-          resume={resume}
-          status={status}
-          stage={stage}
-          error={error}
-          messages={messages}
-          currentTurn={currentTurn}
-          progress={progress}
-          answer={answer}
-          setAnswer={setAnswer}
-          isAwaitingAnswer={isAwaitingAnswer}
-          connection={connection}
-          transcriptRef={transcriptRef}
+          key={live.id}
+          mode={live.mode}
+          jd={live.jd}
+          title={live.title}
+          resumeName={live.resumeName}
+          maxFollowUps={live.maxFollowUps}
+          status={live.status}
+          error={live.error}
+          messages={live.messages}
+          currentTurn={live.turn}
+          draft={live.draft}
+          draftPosition={live.draftPosition}
+          submission={live.submission}
+          connection={live.connection}
+          sync={live.sync}
+          finish={live.finish}
+          canSubmit={canSubmitAnswer(live)}
+          canStop={live.connection === "open" && live.sync === "ready" && live.finish === "active"}
+          onChangeDraft={updateAnswerDraft}
           onSubmitAnswer={submitAnswer}
           onStop={stopInterview}
-          onReconnect={() => connectSocket(sessionId, { resetAttempts: true })}
+          onReconnect={() => {
+            const context = liveContextRef.current;
+            if (context) connectSocket(context);
+          }}
+          onCheck={checkCurrentInterview}
+          onHistory={openHistoryView}
           onBack={resetAll}
         />
       )}
@@ -937,9 +1211,9 @@ export function App() {
           report={report}
           mode={mode}
           sessionId={sessionId}
-          messages={messages}
+          messages={liveSessionsRef.current.get(sessionId)?.messages ?? []}
           onRestart={resetAll}
-          onBackToInterview={() => navigateTo("interview")}
+          onBackToInterview={openHistoryView}
           onExport={downloadReport}
         />
       )}
@@ -1102,156 +1376,6 @@ function openPrintableReport(blob: Blob, sessionId: string, canPrint: () => bool
     win.focus();
     win.print();
   });
-}
-
-function InterviewPage(props: {
-  mode: InterviewMode;
-  sessionId: string;
-  resume: ResumeParseResult | null;
-  status: string;
-  stage: string;
-  error: string;
-  messages: ChatItem[];
-  currentTurn: CurrentTurn | null;
-  progress: number;
-  answer: string;
-  setAnswer: (value: string) => void;
-  isAwaitingAnswer: boolean;
-  connection: ConnectionState;
-  transcriptRef: RefObject<HTMLDivElement | null>;
-  onSubmitAnswer: (event: FormEvent) => void;
-  onStop: () => void;
-  onReconnect: () => void;
-  onBack: () => void;
-}) {
-  return (
-    <section className="workspace">
-      <aside className="sidebar">
-        <button className="ghost-button" onClick={props.onBack}>
-          <ArrowLeft size={16} />
-          返回设置
-        </button>
-
-        <div className="side-section">
-          <span className="side-label">会话</span>
-          <code>{props.sessionId.slice(0, 8) || "待创建"}</code>
-        </div>
-
-        <div className="side-section">
-          <span className="side-label">模式</span>
-          <strong>{modeName(props.mode)}</strong>
-        </div>
-
-        <div className="progress-box">
-          <div className="progress-head">
-            <span>面试进度</span>
-            <strong>{props.progress}%</strong>
-          </div>
-          <div className="progress-track">
-            <div style={{ width: `${props.progress}%` }} />
-          </div>
-          {props.currentTurn?.questionIndex && (
-            <p>
-              当前第 {props.currentTurn.questionIndex}
-              {props.currentTurn.totalQuestions ? ` / ${props.currentTurn.totalQuestions}` : ""} 题
-            </p>
-          )}
-        </div>
-
-        <div className="side-section">
-          <span className="side-label">当前状态</span>
-          <p>{props.status}</p>
-          <small>{props.stage}</small>
-        </div>
-
-        {props.currentTurn?.skillTags?.length ? (
-          <div className="side-section">
-            <span className="side-label">考察技能</span>
-            <div className="tag-list">
-              {props.currentTurn.skillTags.map((tag) => (
-                <span key={tag}>{tag}</span>
-              ))}
-            </div>
-          </div>
-        ) : null}
-
-        {props.resume && (
-          <div className="resume-mini">
-            <FileText size={16} />
-            <span>简历已解析，将用于项目深挖和岗位匹配提问。</span>
-          </div>
-        )}
-      </aside>
-
-      <div className="interview-panel">
-        <div className="interview-header">
-          <div>
-            <h2>实时面试</h2>
-            <p>
-              请像真实面试一样作答。系统会根据你的回答判断是否追问、进入下一题或生成报告。
-            </p>
-          </div>
-          <div className="interview-actions">
-            {props.connection !== "open" && (
-              <button className="secondary-button" onClick={props.onReconnect}>
-                <RotateCcw size={16} />
-                重连
-              </button>
-            )}
-            <button className="danger-button" onClick={props.onStop}>
-              <CircleStop size={16} />
-              结束面试
-            </button>
-          </div>
-        </div>
-
-        {props.error && (
-          <div className="error-callout">
-            <AlertCircle size={16} />
-            {props.error}
-          </div>
-        )}
-
-        <div className="transcript" ref={props.transcriptRef}>
-          {props.messages.map((message) => (
-            <article className={`message ${message.role}`} key={message.id}>
-              <div className="avatar">
-                {message.role === "candidate" ? <User size={16} /> : <Bot size={16} />}
-              </div>
-              <div className="bubble">
-                {message.meta && <span className="message-meta">{message.meta}</span>}
-                <p>{message.content}</p>
-              </div>
-            </article>
-          ))}
-          {!props.isAwaitingAnswer && props.connection === "open" && (
-            <div className="thinking-line">
-              <Loader2 className="spin" size={16} />
-              {props.status}
-            </div>
-          )}
-        </div>
-
-        <form className="composer" onSubmit={props.onSubmitAnswer}>
-          <textarea
-            value={props.answer}
-            onChange={(event) => props.setAnswer(event.target.value)}
-            placeholder={props.isAwaitingAnswer ? "输入你的回答..." : "等待面试官提问..."}
-            rows={3}
-            disabled={!props.isAwaitingAnswer || props.connection !== "open"}
-          />
-          <button
-            className="send-button"
-            disabled={!props.answer.trim() || !props.isAwaitingAnswer || props.connection !== "open"}
-            type="submit"
-            title="发送回答"
-          >
-            <Send size={18} />
-          </button>
-        </form>
-      </div>
-    </section>
-  );
 }
 
 function ReportPage(props: {
