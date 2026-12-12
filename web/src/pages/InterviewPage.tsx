@@ -52,6 +52,7 @@ const transcriptThreshold = 64;
 
 export function InterviewPage(props: InterviewPageProps) {
   const transcript = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLFormElement>(null);
   const stickToBottom = useRef(true);
   const composing = useRef(false);
   const [showJump, setShowJump] = useState(false);
@@ -98,6 +99,53 @@ export function InterviewPage(props: InterviewPageProps) {
       transcript.current.scrollTop = transcript.current.scrollHeight;
     }
   }, [props.messages]);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const form = composer.current;
+    const shell = form?.closest<HTMLElement>(".live-shell");
+    if (wide || !viewport || !form || !shell) return;
+
+    let frame = 0;
+    function updateViewport() {
+      if (!viewport || !form || !shell) return;
+      const overlap = window.innerHeight - viewport.height;
+      const keyboardVisible = viewport.scale === 1 && overlap >= 80;
+      shell.toggleAttribute("data-keyboard-visible", keyboardVisible);
+      if (!keyboardVisible) {
+        shell.style.removeProperty("--live-visible-height");
+        shell.style.removeProperty("--live-keyboard-overlap");
+      } else {
+        shell.style.setProperty("--live-visible-height", `${Math.floor(viewport.height)}px`);
+        shell.style.setProperty("--live-keyboard-overlap", `${Math.round(overlap)}px`);
+        if (form.contains(document.activeElement)) {
+          const belowViewport = form.getBoundingClientRect().bottom - viewport.offsetTop - viewport.height + 8;
+          if (belowViewport > 0) window.scrollBy({ top: belowViewport, behavior: "instant" });
+        }
+      }
+      if (stickToBottom.current && transcript.current) {
+        transcript.current.scrollTop = transcript.current.scrollHeight;
+      }
+    }
+    function scheduleViewportUpdate() {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(updateViewport);
+    }
+    const observer = new ResizeObserver(scheduleViewportUpdate);
+    observer.observe(form);
+    viewport.addEventListener("resize", scheduleViewportUpdate);
+    form.addEventListener("focusin", scheduleViewportUpdate);
+    scheduleViewportUpdate();
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+      viewport.removeEventListener("resize", scheduleViewportUpdate);
+      form.removeEventListener("focusin", scheduleViewportUpdate);
+      shell.removeAttribute("data-keyboard-visible");
+      shell.style.removeProperty("--live-visible-height");
+      shell.style.removeProperty("--live-keyboard-overlap");
+    };
+  }, [wide, finishing]);
 
   function trackScroll() {
     const panel = transcript.current;
@@ -280,7 +328,7 @@ export function InterviewPage(props: InterviewPageProps) {
           </div>
 
           {!finishing && (
-            <form className="composer" onSubmit={props.onSubmitAnswer}>
+            <form className="composer" ref={composer} onSubmit={props.onSubmitAnswer}>
               {draftMoved && <p className="interview-draft-notice">已保留上一题草稿。请编辑或清空后再回答当前题目。</p>}
               <textarea
                 aria-label="面试回答"

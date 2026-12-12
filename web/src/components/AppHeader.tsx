@@ -69,13 +69,13 @@ export function AppHeader({
 
       <div className="topbar-actions">
         <StatusPill connection={connection} />
-        <span className="api-pill" title={API_BASE_URL}>
+        <span className="api-pill topbar-health" title={API_BASE_URL}>
           <Activity size={14} aria-hidden="true" />
           <span>{health?.status === "ok" ? health.model ?? "后端在线" : "检查后端"}</span>
         </span>
         {currentUser && (
           <>
-            <span className="api-pill" title={currentUser.username}>
+            <span className="api-pill topbar-user" title={currentUser.display_name || currentUser.username}>
               <User size={14} aria-hidden="true" />
               <span>{currentUser.display_name || currentUser.username}</span>
             </span>

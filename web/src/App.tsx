@@ -1582,6 +1582,9 @@ async function openPrintableReport(
   popup: Window | null,
   signal: AbortSignal,
 ): Promise<boolean> {
+  if (!blob.size || (blob.type && !/^text\/html(?:;|$)/i.test(blob.type))) {
+    throw new Error("服务没有返回可打印的 HTML 报告。");
+  }
   const fallback = () => {
     if (popup && !popup.closed) popup.close();
     downloadBlob(blob, filename + ".html");
@@ -1615,10 +1618,29 @@ async function openPrintableReport(
     popup.document.body.replaceChildren(frame);
     const ready = await loaded;
     if (signal.aborted) throw new DOMException("导出已取消。", "AbortError");
-    if (!ready || popup.closed || !frame.contentWindow) return fallback();
+    const printDocument = frame.contentDocument;
+    const printWindow = frame.contentWindow;
+    if (!ready || popup.closed || !printWindow || !printDocument?.body?.textContent?.trim()) {
+      return fallback();
+    }
+
+    const printStyles = printDocument.createElement("style");
+    printStyles.textContent = `
+      @page { margin: 14mm 15mm; }
+      @media print {
+        body { max-width: none; margin: 0; padding: 0; }
+        h1, h2, h3, p, li { overflow-wrap: anywhere; }
+        h1, h2, h3 { break-after: avoid; break-inside: avoid; }
+        h3 { margin-block: 16px 6px; }
+        h3 + ul, h2:last-of-type + ul:last-child { break-inside: avoid; }
+        h3 + ul > li { margin-block: 4px; }
+        p, li { orphans: 2; widows: 2; }
+      }
+    `;
+    printDocument.head.append(printStyles);
     popup.focus();
-    frame.contentWindow.focus();
-    frame.contentWindow.print();
+    printWindow.focus();
+    printWindow.print();
     return true;
   } catch (err) {
     if (signal.aborted) throw err;

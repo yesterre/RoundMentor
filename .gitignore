@@ -50,3 +50,6 @@ exports/
 uploads/
 
 docs/design-reference
+
+tests/phase4
+tests/phase5

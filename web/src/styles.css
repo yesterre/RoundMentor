@@ -118,6 +118,7 @@ button:disabled {
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--text-main);
+  min-height: 44px;
   padding: 0;
   font-size: 1.1rem;
   font-weight: 800;
@@ -140,6 +141,19 @@ button:disabled {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: var(--space-2);
+  min-width: 0;
+}
+
+.topbar-user,
+.topbar-health {
+  max-width: min(100%, 13rem);
+}
+
+.topbar-user > span,
+.topbar-health > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .view-tabs,
@@ -957,7 +971,7 @@ button:disabled {
 
 .workspace {
   display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
+  grid-template-columns: clamp(240px, 24.25vw, 310px) minmax(0, 1fr);
   gap: var(--space-5);
   min-height: max(650px, calc(100dvh - 116px));
   align-items: start;
@@ -1726,18 +1740,23 @@ button:disabled {
     flex: 1;
     width: 100%;
     min-height: 0;
-    grid-template-rows: auto minmax(460px, 1fr);
+    grid-template-rows: auto minmax(360px, 1fr);
     gap: var(--space-3);
   }
 
-  .sidebar > .danger-button {
-    grid-row: 1;
-    grid-column: 2;
-    justify-self: end;
+  .sidebar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-2);
   }
 
-  .interview-info {
-    grid-column: 1 / -1;
+  .sidebar > .danger-button {
+    margin-inline-start: auto;
+  }
+
+  .interview-info[open] {
+    flex-basis: 100%;
   }
 
   .interview-info > summary {
@@ -1759,6 +1778,25 @@ button:disabled {
   .interview-panel {
     height: auto;
     align-self: stretch;
+  }
+
+  .live-shell[data-keyboard-visible] {
+    height: auto;
+    padding-bottom: calc(var(--live-keyboard-overlap) + var(--space-6));
+  }
+
+  .live-shell[data-keyboard-visible] .workspace {
+    flex: none;
+    grid-template-rows: auto auto;
+  }
+
+  .live-shell[data-keyboard-visible] .interview-panel {
+    height: max(340px, calc(var(--live-visible-height) - var(--space-4)));
+    grid-template-rows: auto minmax(64px, 1fr) auto;
+  }
+
+  .live-shell[data-keyboard-visible] .composer textarea {
+    max-height: clamp(72px, calc(var(--live-visible-height) * 0.28), 112px);
   }
 
   .interview-actions,
@@ -1785,6 +1823,12 @@ button:disabled {
 
   .topbar {
     grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+    padding-inline: var(--space-3);
+  }
+
+  .topbar-user {
+    max-width: min(100%, 10.5rem);
   }
 
   .auth-panel,
@@ -1800,6 +1844,32 @@ button:disabled {
 
   .history-layout {
     padding: var(--space-3);
+  }
+
+  .view-tabs button,
+  .mode-switch button,
+  .topbar-actions button,
+  .setup-stepper-controls button,
+  .resume-actions button,
+  .history-filters button,
+  .history-actions button,
+  .history-header > button,
+  .report-toolbar button,
+  .sidebar > button,
+  .interview-info > summary,
+  .interview-actions button,
+  .send-button {
+    min-height: 44px;
+  }
+
+  .auth-panel .field input,
+  .setup-jd textarea,
+  .composer textarea {
+    font-size: 16px;
+  }
+
+  .report-actions button {
+    flex: 1 1 auto;
   }
 
   .interview-header,
