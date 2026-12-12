@@ -43,6 +43,8 @@ export interface InterviewSessionSummary {
   completed_at?: string | null;
 }
 
+export type HistoryFilter = "all" | "in-progress" | "completed";
+
 export interface SessionChatMessage {
   role: "interviewer" | "candidate" | "system";
   content: string;
@@ -122,6 +124,27 @@ export interface InterviewReport {
   missed_knowledge?: MissedKnowledge[];
   study_suggestions?: string[];
 }
+
+export type ReportVerification =
+  | { status: "unknown" | "checking" | "missing" }
+  | { status: "available"; report: InterviewReport }
+  | { status: "error"; message: string };
+
+export interface ReportContext {
+  userId: string;
+  sessionId: string;
+  mode: InterviewMode;
+  source: "history" | "live";
+  title?: string;
+  completedAt?: string | null;
+  report: InterviewReport;
+}
+
+export type ReportExportFormat = "markdown" | "pdf";
+
+export type ReportExportState =
+  | { status: "loading" }
+  | { status: "success" | "error"; message: string };
 
 export type ServerMessage =
   | {

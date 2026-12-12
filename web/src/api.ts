@@ -140,9 +140,10 @@ export async function getMe(token: string): Promise<UserPublic> {
   return parseJson(response);
 }
 
-export async function listInterviewSessions(token: string): Promise<InterviewSessionSummary[]> {
+export async function listInterviewSessions(token: string, signal?: AbortSignal): Promise<InterviewSessionSummary[]> {
   const response = await request(`${API_BASE_URL}/interview/sessions`, {
     headers: authHeaders(token),
+    signal,
   });
   const payload = await parseJson<{ items: InterviewSessionSummary[] }>(response);
   return payload.items;
@@ -176,11 +177,13 @@ export async function exportInterviewReport(
   token: string,
   sessionId: string,
   format: "markdown" | "pdf" | "html",
+  signal?: AbortSignal,
 ): Promise<Blob> {
   const response = await request(
     `${API_BASE_URL}/interview/report/${sessionId}/export?format=${encodeURIComponent(format)}`,
     {
       headers: authHeaders(token),
+      signal,
     },
   );
   if (!response.ok) {

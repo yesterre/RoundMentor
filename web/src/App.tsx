@@ -1,14 +1,4 @@
-import {
-  AlertCircle,
-  ArrowLeft,
-  CheckCircle2,
-  FileText,
-  History,
-  Loader2,
-  Play,
-  RotateCcw,
-} from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   ApiError,
@@ -26,13 +16,16 @@ import {
 import { AppHeader } from "./components/AppHeader";
 import type { ConnectionState, View } from "./components/AppHeader";
 import { AuthPage } from "./pages/AuthPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { InterviewPage } from "./pages/InterviewPage";
+import { ReportPage } from "./pages/ReportPage";
 import { SetupPage } from "./pages/SetupPage";
 import type {
   AnswerSubmission,
   AuthMode,
   ChatItem,
   CurrentTurn,
+  HistoryFilter,
   InterviewFinish,
   InterviewMode,
   InterviewReport,
@@ -40,6 +33,10 @@ import type {
   InterviewSessionSummary,
   InterviewSync,
   InterviewTurnMessage,
+  ReportContext,
+  ReportExportFormat,
+  ReportExportState,
+  ReportVerification,
   ResumeUploadOutcome,
   ServerMessage,
   SessionChatMessage,
@@ -66,8 +63,27 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 4000] as const;
 const REPORT_DELAYS_MS = [1000, 2000, 4000] as const;
 const QUERY_TIMEOUT_MS = 8000;
 const CONNECT_TIMEOUT_MS = 12000;
+const REPORT_VERIFICATION_LIMIT = 3;
 
 type Account = { token: string };
+
+type HistoryScope = {
+  account: Account;
+  userId: string;
+  revision: number;
+  loading: boolean;
+  rows: Map<string, InterviewSessionSummary>;
+  checks: Map<string, ReportVerification>;
+  queue: Set<string>;
+};
+
+type ReportCheck = { scope: HistoryScope; sessionId: string };
+type ExportSource = "history" | "report";
+type ReportExport = { sessionId: string; controller: AbortController; popup: Window | null };
+
+function exportKey(source: ExportSource, sessionId: string, format: ReportExportFormat) {
+  return `${source}:${sessionId}:${format}`;
+}
 
 type LiveInterview = {
   id: string;
@@ -164,8 +180,22 @@ function extendsHistory(previous: SessionChatMessage[], current: SessionChatMess
   );
 }
 
-function isInterviewReport(value: InterviewReport): boolean {
-  return Number.isFinite(value?.overall_score);
+function isInterviewReport(value: unknown): value is InterviewReport {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if ("overall_score" in value && typeof value.overall_score === "number" &&
+    Number.isFinite(value.overall_score) && value.overall_score >= 1 && value.overall_score <= 10) return true;
+  if ("grade" in value && typeof value.grade === "string" && /^[ABCD]$/.test(value.grade)) return true;
+  return Object.entries(value).some(([key, field]) => {
+    if (key === "overall_assessment" || key === "hiring_recommendation") {
+      return typeof field === "string" && Boolean(field.trim());
+    }
+    return ["skill_scores", "round_scores", "strengths", "improvements", "missed_knowledge", "study_suggestions"].includes(key) &&
+      Array.isArray(field) && field.length > 0;
+  });
+}
+
+function canResumeSession(status: InterviewSessionSummary["status"]): boolean {
+  return status === "pending" || status === "analyzing" || status === "interviewing" || status === "evaluating";
 }
 
 function definitelyRejected(message: string): boolean {
@@ -176,9 +206,6 @@ function definitelyRejected(message: string): boolean {
     /^Too many answers\. Please retry after \d+ seconds\.$/.test(message)
   );
 }
-
-const modeName = (mode: InterviewMode) =>
-  mode === "professional" ? "专业面试模式" : "练习模式";
 
 const difficultyName = (difficulty?: string) => {
   const map: Record<string, string> = {
@@ -215,7 +242,6 @@ export function App() {
   const [view, setView] = useState<View>("setup");
   const [jdText, setJdText] = useState(sampleJd);
   const [setupMode, setSetupMode] = useState<InterviewMode>("professional");
-  const [mode, setMode] = useState<InterviewMode>("professional");
   const [maxFollowUps, setMaxFollowUps] = useState(2);
   const [authToken, setAuthToken] = useState(() => localStorage.getItem(AUTH_TOKEN_KEY) ?? "");
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
@@ -230,14 +256,16 @@ export function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [resumeFile, setResumeFile] = useState<File | null>(null);
   const [resumeOutcome, setResumeOutcome] = useState<ResumeUploadOutcome | null>(null);
-  const [sessionId, setSessionId] = useState("");
   const [historyItems, setHistoryItems] = useState<InterviewSessionSummary[]>([]);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [live, setLive] = useState<LiveInterview | null>(null);
   const [setupError, setSetupError] = useState("");
   const [isStarting, setIsStarting] = useState(false);
-  const [report, setReport] = useState<InterviewReport | null>(null);
+  const [reportContext, setReportContext] = useState<ReportContext | null>(null);
+  const [reportChecks, setReportChecks] = useState(new Map<string, ReportVerification>());
+  const [exportStates, setExportStates] = useState<Record<string, ReportExportState | undefined>>({});
   const [health, setHealth] = useState<{ status: string; model?: string; debug?: boolean } | null>(
     null,
   );
@@ -246,7 +274,11 @@ export function App() {
   const authSubmitRef = useRef<Account | null>(null);
   const startPendingRef = useRef(false);
   const navigationRef = useRef(0);
-  const historyRequestRef = useRef(0);
+  const viewRef = useRef<View>("setup");
+  const historyScrollRef = useRef(0);
+  const historyScopeRef = useRef<HistoryScope | null>(null);
+  const runningChecksRef = useRef(new Set<ReportCheck>());
+  const activeExportsRef = useRef(new Map<string, ReportExport>());
   const liveSessionsRef = useRef(new Map<string, LiveInterview>());
   const liveContextRef = useRef<LiveContext | null>(null);
 
@@ -296,6 +328,11 @@ export function App() {
     return () => closeSocket(false);
   }, []);
 
+  useLayoutEffect(() => {
+    if (view === "history") window.scrollTo({ top: historyScrollRef.current, behavior: "instant" });
+    if (view === "report") window.scrollTo({ top: 0, behavior: "instant" });
+  }, [view, reportContext?.sessionId]);
+
   const resumeFileError = validateResumeFile(resumeFile);
   const canStart = Boolean(
     currentUser &&
@@ -309,25 +346,147 @@ export function App() {
       !isStarting,
   );
 
+
+  function getHistoryScope(account: Account, userId: string): HistoryScope {
+    const existing = historyScopeRef.current;
+    if (existing?.account === account && existing.userId === userId) return existing;
+    const scope: HistoryScope = {
+      account,
+      userId,
+      revision: 0,
+      loading: false,
+      rows: new Map(),
+      checks: new Map(),
+      queue: new Set(),
+    };
+    historyScopeRef.current = scope;
+    return scope;
+  }
+
+  function isCurrentHistory(scope: HistoryScope): boolean {
+    return historyScopeRef.current === scope && accountRef.current === scope.account;
+  }
+
+  function publishReportChecks(scope: HistoryScope) {
+    if (isCurrentHistory(scope)) setReportChecks(new Map(scope.checks));
+  }
+
   async function loadHistory() {
     const account = accountRef.current;
-    if (!authToken || account.token !== authToken) return;
-    const requestId = ++historyRequestRef.current;
+    if (!currentUser || !authToken || account.token !== authToken) return;
+    const scope = getHistoryScope(account, currentUser.id);
+    if (scope.loading) return;
+    scope.loading = true;
     setIsHistoryLoading(true);
     setHistoryError("");
     try {
-      const items = await listInterviewSessions(authToken);
-      if (accountRef.current === account && historyRequestRef.current === requestId) {
-        setHistoryItems(items);
+      const items = await listInterviewSessions(authToken, AbortSignal.timeout(QUERY_TIMEOUT_MS));
+      if (!isCurrentHistory(scope)) return;
+      const previousRows = scope.rows;
+      scope.revision += 1;
+      scope.rows = new Map(items.map((item) => [item.session_id, item]));
+      scope.queue.clear();
+      for (const [id, check] of scope.checks) {
+        const item = scope.rows.get(id);
+        const previous = previousRows.get(id);
+        const changedCompletion = Boolean(
+          previous?.status === "completed" && item?.status === "completed" &&
+          previous.completed_at && item.completed_at && previous.completed_at !== item.completed_at,
+        );
+        if (changedCompletion || (item && item.status !== "completed") ||
+          check.status === "checking" || (!item && check.status !== "available")) {
+          scope.checks.delete(id);
+        }
       }
+      for (const item of items) {
+        if (item.status === "completed" && !scope.checks.has(item.session_id)) {
+          scope.queue.add(item.session_id);
+        }
+      }
+      setHistoryItems(items);
+      publishReportChecks(scope);
+      pumpReportChecks(scope);
     } catch (err) {
-      if (accountRef.current === account && historyRequestRef.current === requestId) {
+      if (isCurrentHistory(scope)) {
         setHistoryError(err instanceof Error ? err.message : "加载历史记录失败。");
       }
     } finally {
-      if (accountRef.current === account && historyRequestRef.current === requestId) {
-        setIsHistoryLoading(false);
+      scope.loading = false;
+      if (isCurrentHistory(scope)) setIsHistoryLoading(false);
+    }
+  }
+
+  function pumpReportChecks(scope: HistoryScope) {
+    if (!isCurrentHistory(scope) || viewRef.current !== "history") return;
+    const running = runningChecksRef.current;
+    for (const sessionId of scope.queue) {
+      if (running.size >= REPORT_VERIFICATION_LIMIT) break;
+      if (Array.from(running).some((job) => job.scope === scope && job.sessionId === sessionId)) continue;
+      scope.queue.delete(sessionId);
+      const job: ReportCheck = { scope, sessionId };
+      running.add(job);
+      scope.checks.set(sessionId, { status: "checking" });
+      publishReportChecks(scope);
+      void verifyHistoryReport(job, scope.revision);
+    }
+  }
+
+  function retryHistoryReport(sessionId: string) {
+    const scope = historyScopeRef.current;
+    if (!scope || !isCurrentHistory(scope) || scope.rows.get(sessionId)?.status !== "completed") return;
+    if (scope.checks.get(sessionId)?.status !== "error") return;
+    scope.checks.set(sessionId, { status: "unknown" });
+    scope.queue.add(sessionId);
+    publishReportChecks(scope);
+    pumpReportChecks(scope);
+  }
+
+  async function verifyHistoryReport(job: ReportCheck, revision: number) {
+    const { scope, sessionId } = job;
+    const current = () => isCurrentHistory(scope) && scope.revision === revision &&
+      scope.rows.get(sessionId)?.status === "completed" && scope.checks.get(sessionId)?.status === "checking";
+    try {
+      const data = await getInterviewReport(scope.account.token, sessionId, AbortSignal.timeout(QUERY_TIMEOUT_MS));
+      if (!isInterviewReport(data)) throw new Error("服务返回的评估报告不完整。");
+      if (current()) scope.checks.set(sessionId, { status: "available", report: data });
+    } catch (err) {
+      if (!current()) return;
+      const missing = err instanceof ApiError && err.status === 404 && err.message === "Report not found";
+      const unfinished = err instanceof ApiError && err.status === 400 && err.message === "Interview not yet completed";
+      if (missing || unfinished) {
+        try {
+          const snapshot = await getInterviewSession(scope.account.token, sessionId, AbortSignal.timeout(QUERY_TIMEOUT_MS));
+          if (!current()) return;
+          if (snapshot.session_id !== sessionId || snapshot.user_id !== scope.userId) {
+            throw new Error("无法核实会话归属。");
+          }
+          if (snapshot.status !== "completed") {
+            scope.checks.set(sessionId, { status: "error", message: "会话状态已变化，正在刷新历史记录。" });
+            setHistoryItems((items) => items.map((item) => item.session_id === sessionId
+              ? { ...item, status: snapshot.status }
+              : item));
+            void loadHistory();
+            return;
+          }
+          if (missing) {
+            scope.checks.set(sessionId, { status: "missing" });
+            return;
+          }
+        } catch (snapshotError) {
+          err = snapshotError;
+        }
       }
+      if (current()) {
+        scope.checks.set(sessionId, {
+          status: "error",
+          message: err instanceof Error ? err.message : "无法核验评估报告。",
+        });
+      }
+    } finally {
+      runningChecksRef.current.delete(job);
+      publishReportChecks(scope);
+      const currentScope = historyScopeRef.current;
+      if (currentScope) pumpReportChecks(currentScope);
     }
   }
 
@@ -369,6 +528,11 @@ export function App() {
   }
 
   function navigateTo(nextView: View) {
+    if (viewRef.current !== nextView) {
+      if (viewRef.current === "history") historyScrollRef.current = window.scrollY;
+      cancelReportExports();
+    }
+    viewRef.current = nextView;
     navigationRef.current += 1;
     setView(nextView);
   }
@@ -390,17 +554,21 @@ export function App() {
     setIsAuthenticating(false);
     setJdText(sampleJd);
     setSetupMode("professional");
-    setMode("professional");
     setMaxFollowUps(2);
     setResumeFile(null);
     setResumeOutcome(null);
     setSetupError("");
     setIsStarting(false);
     setHistoryItems([]);
+    setHistoryFilter("all");
+    historyScopeRef.current = null;
+    setReportChecks(new Map());
     setHistoryError("");
     setIsHistoryLoading(false);
     liveSessionsRef.current.clear();
     resetAll();
+    historyScrollRef.current = 0;
+    setExportStates({});
   }
 
   function handleResumeFile(file: File | null) {
@@ -433,7 +601,7 @@ export function App() {
       if (resumeFile && response.resume) {
         setResumeOutcome({ status: "parsed", result: response.resume });
       }
-      setReport(null);
+      setReportContext(null);
       const opening: ChatItem = {
         id: uid(),
         role: "system",
@@ -812,12 +980,25 @@ export function App() {
 
   function showReport(context: LiveContext, data: InterviewReport) {
     if (!isActive(context)) return;
-    context.interview.finish = "ready";
-    context.interview.status = "评估报告已生成。";
-    context.interview.error = "";
-    setSessionId(context.interview.id);
-    setMode(context.interview.mode);
-    setReport(data);
+    const { interview } = context;
+    interview.finish = "ready";
+    interview.status = "评估报告已生成。";
+    interview.error = "";
+    const scope = getHistoryScope(context.account, interview.userId);
+    scope.checks.set(interview.id, { status: "available", report: data });
+    scope.queue.delete(interview.id);
+    publishReportChecks(scope);
+    const summary = scope.rows.get(interview.id);
+    const jobTitle = interview.jd.match(/^\s*(?:目标)?岗位[：:]\s*(.+)$/m)?.[1].trim();
+    setReportContext({
+      userId: interview.userId,
+      sessionId: interview.id,
+      mode: interview.mode,
+      source: "live",
+      title: summary?.title || interview.title || jobTitle,
+      completedAt: summary?.completed_at,
+      report: data,
+    });
     closeSocket();
     navigateTo("report");
     void loadHistory();
@@ -910,57 +1091,107 @@ export function App() {
 
   async function openHistoryView() {
     closeSocket();
+    setReportContext(null);
     navigateTo("history");
     await loadHistory();
+    const scope = historyScopeRef.current;
+    if (scope) pumpReportChecks(scope);
   }
 
-  async function openHistoricalReport(item: InterviewSessionSummary) {
+  function openHistoricalReport(item: InterviewSessionSummary) {
+    const scope = historyScopeRef.current;
+    if (!scope || !isCurrentHistory(scope) || currentUser?.id !== scope.userId || viewRef.current !== "history") return;
+    const session = scope.rows.get(item.session_id);
+    const check = scope.checks.get(item.session_id);
+    if (session?.status !== "completed" || check?.status !== "available") return;
+    closeSocket();
+    setReportContext({
+      userId: scope.userId,
+      sessionId: session.session_id,
+      mode: session.mode,
+      source: "history",
+      title: session.title,
+      completedAt: session.completed_at,
+      report: check.report,
+    });
+    navigateTo("report");
+  }
+
+
+  function cancelReportExports() {
+    const jobs = activeExportsRef.current;
+    if (!jobs.size) return;
+    const keys = [...jobs.keys()];
+    for (const job of jobs.values()) {
+      job.controller.abort();
+      if (job.popup && !job.popup.closed) job.popup.close();
+    }
+    jobs.clear();
+    setExportStates((previous) => {
+      const next = { ...previous };
+      for (const key of keys) delete next[key];
+      return next;
+    });
+  }
+
+  async function downloadReport(sessionId: string, format: ReportExportFormat, source: ExportSource) {
     const account = accountRef.current;
-    if (!authToken || account.token !== authToken) return;
-    const navigation = ++navigationRef.current;
-    try {
-      const data = await getInterviewReport(authToken, item.session_id);
-      if (accountRef.current !== account || navigationRef.current !== navigation) return;
-      closeSocket();
-      setSessionId(item.session_id);
-      setMode(item.mode);
-      setReport(data);
-      navigateTo("report");
-    } catch (err) {
-      if (accountRef.current === account && navigationRef.current === navigation) {
-        setHistoryError(err instanceof Error ? err.message : "加载报告失败。");
+    if (!currentUser || !authToken || account.token !== authToken || viewRef.current !== source) return;
+    if (source === "history") {
+      const scope = historyScopeRef.current;
+      if (!scope || !isCurrentHistory(scope) || scope.rows.get(sessionId)?.status !== "completed" ||
+        scope.checks.get(sessionId)?.status !== "available") return;
+    } else if (reportContext?.sessionId !== sessionId || reportContext.userId !== currentUser.id) return;
+
+    const jobs = activeExportsRef.current;
+    if (Array.from(jobs.values()).some((job) => job.sessionId === sessionId)) return;
+    const key = exportKey(source, sessionId, format);
+    const job: ReportExport = { sessionId, controller: new AbortController(), popup: null };
+    jobs.set(key, job);
+    if (format === "pdf") {
+      try {
+        job.popup = window.open("about:blank", "_blank");
+        if (job.popup) job.popup.opener = null;
+      } catch {
+        job.popup = null;
       }
     }
-  }
-
-  async function downloadReport(sessionId: string, format: "markdown" | "pdf") {
-    const account = accountRef.current;
-    if (!authToken || account.token !== authToken) return;
-    setHistoryError("");
+    const current = () => accountRef.current === account && viewRef.current === source &&
+      jobs.get(key) === job;
+    setExportStates((previous) => ({ ...previous, [key]: { status: "loading" } }));
+    let succeeded = false;
     try {
-      const blob = await exportInterviewReport(authToken, sessionId, format);
-      if (accountRef.current !== account) return;
+      const blob = await exportInterviewReport(authToken, sessionId, format, job.controller.signal);
+      if (!current()) return;
+      let message = "已下载 Markdown 报告。";
+      const filename = "interview-report-" + sessionId.slice(0, 8);
       if (format === "pdf") {
-        openPrintableReport(blob, sessionId, () => accountRef.current === account);
-        return;
+        const printed = await openPrintableReport(blob, filename, job.popup, job.controller.signal);
+        message = printed ? "已打开浏览器打印。" : "已下载可打印的 HTML 报告。";
+      } else {
+        downloadBlob(blob, filename + ".md");
       }
-      downloadBlob(blob, `interview-report-${sessionId.slice(0, 8)}.md`);
+      if (!current()) return;
+      succeeded = true;
+      setExportStates((previous) => ({ ...previous, [key]: { status: "success", message } }));
     } catch (err) {
-      if (accountRef.current !== account) return;
+      if (!current()) return;
       const message = err instanceof Error ? err.message : "导出报告失败。";
-      setHistoryError(message);
+      setExportStates((previous) => ({ ...previous, [key]: { status: "error", message } }));
+    } finally {
+      if (!succeeded && job.popup && !job.popup.closed) job.popup.close();
+      if (jobs.get(key) === job) jobs.delete(key);
     }
   }
-
 
   function resumeHistoricalInterview(item: InterviewSessionSummary) {
-    if (!currentUser) return;
+    if (!currentUser || viewRef.current !== "history" || !canResumeSession(item.status)) return;
     const previous = liveSessionsRef.current.get(item.session_id);
     activateInterview(previous ?? createLiveInterview({
       id: item.session_id,
       userId: currentUser.id,
       mode: item.mode,
-      jd: item.jd_preview,
+      jd: "",
       title: item.title,
       maxFollowUps: item.max_follow_ups,
     }));
@@ -1120,8 +1351,7 @@ export function App() {
   function resetAll() {
     closeSocket();
     navigateTo("setup");
-    setSessionId("");
-    setReport(null);
+    setReportContext(null);
   }
 
   return (
@@ -1220,162 +1450,36 @@ export function App() {
       {currentUser && view === "history" && (
         <HistoryPage
           items={historyItems}
+          filter={historyFilter}
           isLoading={isHistoryLoading}
           error={historyError}
+          checks={reportChecks}
+          getPrintState={(id) => exportStates[exportKey("history", id, "pdf")]}
+          onFilter={setHistoryFilter}
           onRefresh={loadHistory}
           onViewReport={openHistoricalReport}
+          onRetryReport={retryHistoryReport}
           onResume={resumeHistoricalInterview}
-          onExport={downloadReport}
+          onPrint={(id) => downloadReport(id, "pdf", "history")}
         />
       )}
 
-      {currentUser && view === "report" && report && (
+      {currentUser && view === "report" && reportContext?.userId === currentUser.id && (
         <ReportPage
-          report={report}
-          mode={mode}
-          sessionId={sessionId}
-          messages={liveSessionsRef.current.get(sessionId)?.messages ?? []}
+          context={{
+            ...reportContext,
+            title: reportContext.title || historyScopeRef.current?.rows.get(reportContext.sessionId)?.title,
+            completedAt: reportContext.completedAt ?? historyScopeRef.current?.rows.get(reportContext.sessionId)?.completed_at,
+          }}
+          markdown={exportStates[exportKey("report", reportContext.sessionId, "markdown")]}
+          pdf={exportStates[exportKey("report", reportContext.sessionId, "pdf")]}
           onRestart={resetAll}
-          onBackToInterview={openHistoryView}
-          onExport={downloadReport}
+          onBack={openHistoryView}
+          onExport={(format) => downloadReport(reportContext.sessionId, format, "report")}
         />
       )}
     </main>
   );
-}
-
-function HistoryPage(props: {
-  items: InterviewSessionSummary[];
-  isLoading: boolean;
-  error: string;
-  onRefresh: () => void;
-  onViewReport: (item: InterviewSessionSummary) => void;
-  onResume: (item: InterviewSessionSummary) => void;
-  onExport: (sessionId: string, format: "markdown" | "pdf") => void;
-}) {
-  return (
-    <section className="history-layout">
-      <div className="history-header">
-        <div>
-          <span className="eyebrow">面试记录</span>
-          <h1>历史面试与报告管理</h1>
-          <p>查看当前账号下的面试进度、报告结果，或继续未完成的模拟面试。</p>
-        </div>
-        <button className="secondary-button" onClick={props.onRefresh} type="button">
-          {props.isLoading ? <Loader2 className="spin" size={16} /> : <RotateCcw size={16} />}
-          刷新
-        </button>
-      </div>
-
-      {props.error && (
-        <div className="error-callout">
-          <AlertCircle size={16} />
-          {props.error}
-        </div>
-      )}
-
-      {props.isLoading && !props.items.length ? (
-        <div className="empty-state">
-          <Loader2 className="spin" size={18} />
-          正在加载历史记录
-        </div>
-      ) : null}
-
-      {!props.isLoading && !props.items.length ? (
-        <div className="empty-state">
-          <History size={18} />
-          还没有历史面试，先创建一场新的模拟面试。
-        </div>
-      ) : null}
-
-      {props.items.length ? (
-        <div className="history-list">
-          {props.items.map((item) => (
-            <article className="history-item" key={item.session_id}>
-              <div className="history-main">
-                <div className="history-title-row">
-                  <h2>{item.title || "未命名面试"}</h2>
-                  <span className={`session-status status-${item.status}`}>
-                    {sessionStatusName(item.status)}
-                  </span>
-                </div>
-                <p>{item.jd_preview}</p>
-                <div className="history-meta">
-                  <span>{modeName(item.mode)}</span>
-                  <span>{item.assessment_count} 次回答</span>
-                  {item.question_count ? <span>{item.question_count} 道题</span> : null}
-                  <span>{formatSessionTime(item.updated_at || item.created_at)}</span>
-                </div>
-              </div>
-
-              <div className="history-score">
-                {item.overall_score ? (
-                  <>
-                    <strong>{item.overall_score.toFixed(1)}</strong>
-                    <span>{item.grade ?? "报告"}</span>
-                  </>
-                ) : (
-                  <>
-                    <strong>{item.current_question_index || "-"}</strong>
-                    <span>当前题</span>
-                  </>
-                )}
-              </div>
-
-              <div className="history-actions">
-                {item.has_report ? (
-                  <>
-                    <button className="primary-small" onClick={() => props.onViewReport(item)} type="button">
-                      <FileText size={16} />
-                      查看报告
-                    </button>
-                    <button
-                      className="secondary-button"
-                      onClick={() => props.onExport(item.session_id, "pdf")}
-                      type="button"
-                    >
-                      <FileText size={16} />
-                      打印 PDF
-                    </button>
-                  </>
-                ) : null}
-                {item.status !== "completed" && item.status !== "failed" ? (
-                  <button className="secondary-button" onClick={() => props.onResume(item)} type="button">
-                    <Play size={16} />
-                    继续面试
-                  </button>
-                ) : null}
-              </div>
-            </article>
-          ))}
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-function sessionStatusName(status: InterviewSessionSummary["status"]) {
-  const map: Record<InterviewSessionSummary["status"], string> = {
-    pending: "待开始",
-    analyzing: "分析中",
-    interviewing: "面试中",
-    evaluating: "评估中",
-    completed: "已完成",
-    failed: "失败",
-  };
-  return map[status] ?? status;
-}
-
-function formatSessionTime(value?: string | null) {
-  if (!value) return "时间未知";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -1387,169 +1491,55 @@ function downloadBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-function openPrintableReport(blob: Blob, sessionId: string, canPrint: () => boolean) {
+
+async function openPrintableReport(
+  blob: Blob,
+  filename: string,
+  popup: Window | null,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const fallback = () => {
+    if (popup && !popup.closed) popup.close();
+    downloadBlob(blob, filename + ".html");
+    return false;
+  };
+  if (!popup || popup.closed) return fallback();
+
   const url = URL.createObjectURL(blob);
-  const win = window.open(url, `interview-report-${sessionId.slice(0, 8)}`);
-  if (!win) {
-    downloadBlob(blob, `interview-report-${sessionId.slice(0, 8)}.html`);
-    return;
+  try {
+    const frame = popup.document.createElement("iframe");
+    frame.title = "可打印面试评估报告";
+    frame.sandbox.add("allow-same-origin", "allow-modals");
+    frame.style.cssText = "display:block;width:100%;height:100vh;border:0";
+    const loaded = new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => complete(false), QUERY_TIMEOUT_MS);
+      function abort() { complete(false); }
+      function complete(ready: boolean) {
+        window.clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        frame.onload = null;
+        frame.onerror = null;
+        resolve(ready);
+      }
+      frame.onload = () => complete(true);
+      frame.onerror = () => complete(false);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    popup.document.title = "面试评估报告";
+    popup.document.body.style.margin = "0";
+    frame.src = url;
+    popup.document.body.replaceChildren(frame);
+    const ready = await loaded;
+    if (signal.aborted) throw new DOMException("导出已取消。", "AbortError");
+    if (!ready || popup.closed || !frame.contentWindow) return fallback();
+    popup.focus();
+    frame.contentWindow.focus();
+    frame.contentWindow.print();
+    return true;
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return fallback();
+  } finally {
+    URL.revokeObjectURL(url);
   }
-  win.addEventListener("load", () => {
-    if (!canPrint()) return;
-    win.focus();
-    win.print();
-  });
-}
-
-function ReportPage(props: {
-  report: InterviewReport;
-  mode: InterviewMode;
-  sessionId: string;
-  messages: ChatItem[];
-  onRestart: () => void;
-  onBackToInterview: () => void;
-  onExport: (sessionId: string, format: "markdown" | "pdf") => void;
-}) {
-  const skillScores = props.report.skill_scores ?? [];
-  const grade = props.report.grade ?? "?";
-  const overall = props.report.overall_score ?? 0;
-
-  return (
-    <section className="report-layout">
-      <div className="report-hero">
-        <button className="ghost-button" onClick={props.onBackToInterview}>
-          <ArrowLeft size={16} />
-          返回面试记录
-        </button>
-        <div className="grade-lockup">
-          <span className={`grade grade-${grade}`}>{grade}</span>
-          <div>
-            <span className="eyebrow">面试报告</span>
-            <h1>{overall.toFixed(1)} / 10</h1>
-            <p>{props.report.overall_assessment}</p>
-          </div>
-        </div>
-        <div className="report-actions">
-          <button
-            className="secondary-button"
-            onClick={() => props.onExport(props.sessionId, "markdown")}
-          >
-            <FileText size={16} />
-            导出 Markdown
-          </button>
-          <button className="secondary-button" onClick={() => props.onExport(props.sessionId, "pdf")}>
-            <FileText size={16} />
-            打印 / 保存 PDF
-          </button>
-          <button className="primary-small" onClick={props.onRestart}>
-            <RotateCcw size={16} />
-            重新开始
-          </button>
-        </div>
-      </div>
-
-      <div className="report-grid">
-        {props.report.hiring_recommendation && (
-          <section className="report-section span-2">
-            <h2>面试结论</h2>
-            <p className="recommendation">{props.report.hiring_recommendation}</p>
-          </section>
-        )}
-
-        {props.report.round_scores?.length ? (
-          <section className="report-section">
-            <h2>轮次表现</h2>
-            <div className="round-list">
-              {props.report.round_scores.map((round) => (
-                <div className="round-item" key={round.round_name}>
-                  <div>
-                    <strong>{round.round_name}</strong>
-                    <p>{round.summary}</p>
-                  </div>
-                  <span>{round.score.toFixed(1)}</span>
-                </div>
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-        <section className="report-section">
-          <h2>技能评分</h2>
-          <div className="skill-list">
-            {skillScores.map((skill) => (
-              <div className="skill-item" key={skill.skill_name}>
-                <div className="skill-head">
-                  <strong>{skill.skill_name}</strong>
-                  <span>{skill.score}/10</span>
-                </div>
-                <div className="score-track">
-                  <div style={{ width: `${Math.max(8, skill.score * 10)}%` }} />
-                </div>
-                <p>{skill.evidence}</p>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <ReportList title="优势表现" items={props.report.strengths ?? []} positive />
-        <ReportList title="改进建议" items={props.report.improvements ?? []} />
-
-        {props.report.missed_knowledge?.length ? (
-          <section className="report-section span-2">
-            <h2>遗漏知识点</h2>
-            <div className="missed-list">
-              {props.report.missed_knowledge.map((item) => (
-                <details key={item.question}>
-                  <summary>
-                    <span>{item.question}</span>
-                    <strong>{item.score}/10</strong>
-                  </summary>
-                  <ul>
-                    {item.missed_points.map((point) => (
-                      <li key={point}>{point}</li>
-                    ))}
-                  </ul>
-                  <p>{item.reference_answer}</p>
-                </details>
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-        {props.report.study_suggestions?.length ? (
-          <section className="report-section span-2">
-            <h2>学习建议</h2>
-            <div className="suggestion-list">
-              {props.report.study_suggestions.map((item) => (
-                <span key={item}>
-                  <CheckCircle2 size={16} />
-                  {item}
-                </span>
-              ))}
-            </div>
-          </section>
-        ) : null}
-      </div>
-    </section>
-  );
-}
-
-function ReportList(props: {
-  title: string;
-  items: { point: string; evidence: string }[];
-  positive?: boolean;
-}) {
-  return (
-    <section className="report-section">
-      <h2>{props.title}</h2>
-      <div className="highlight-list">
-        {props.items.map((item) => (
-          <article className={props.positive ? "positive" : ""} key={`${item.point}-${item.evidence}`}>
-            <strong>{item.point}</strong>
-            <p>{item.evidence}</p>
-          </article>
-        ))}
-      </div>
-    </section>
-  );
 }
