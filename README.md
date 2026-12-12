@@ -1,329 +1,163 @@
-# AI Mock Interview Agent
+# RoundMentor
 
-面向 AI 应用开发岗的智能模拟面试系统。项目以岗位 JD 和候选人简历为输入，通过 LangGraph 编排多 Agent 工作流，结合 RAG 题库检索、长期记忆、实时 WebSocket 对话和结构化评估报告，模拟一场可追问、可复盘、可部署的技术面试。
+RoundMentor 是一个面向 AI 应用开发岗的模拟面试系统。输入岗位描述（JD），可选上传简历，即可开始一场会根据回答动态追问的技术面试。结束后可以回看会话、查看分项评分，并导出报告。
 
-## 核心亮点
+![RoundMentor 实时面试界面，左侧显示进度和技能标签，右侧显示对话与回答输入框](images/实时面试.png)
 
-- **JD + 简历驱动出题**：解析岗位要求和候选人经历，围绕项目经验、岗位技能缺口和历史弱项生成个性化问题。
-- **双模式面试流程**：支持 `practice` 练习模式和 `professional` 专业模式；专业模式包含一面技术深度和二面技术广度。
-- **LangGraph 多 Agent 编排**：使用 `StateGraph`、条件边、`interrupt_before` 和 PostgreSQL checkpoint 管理可中断、可恢复的人机协同面试流程；本地开发可回退到 `MemorySaver`。
-- **高级 RAG 检索链路**：基于 ChromaDB、Embedding、BM25、RRF、多查询、元数据重排、parent-child chunking 和 parent hydration 构建题库检索。
-- **长期记忆系统**：生产环境使用 PostgreSQL 保存结构化记忆，并通过 pgvector 建立语义记忆索引；本地开发保留 SQLite + ChromaDB fallback，跨会话记录用户画像、简历项目、弱项技能和面试反思。
-- **实时工程化交互**：FastAPI 同时提供 REST 与 WebSocket API，React/Vite 前端支持 JD 输入、简历上传、实时答题、追问、提前结束和报告展示。
-- **Redis 运行增强**：Docker Compose 环境中启用 Redis，用于接口限流、回答并发锁、会话/报告缓存和 WebSocket 在线状态。
-- **可量化评估**：提供 retrieval golden evaluation 与 RAGAS 生成评估，用指标衡量 RAG 召回、上下文质量和生成 groundedness。
+## 使用流程
 
-## 技术栈
+1. **登录或注册。** 会话、历史记录和报告归属当前账号。
+2. **创建面试。** 填写目标岗位 JD，选择模式和每题追问上限。简历为可选项，支持 PDF、PNG、JPG 和 JPEG。
+3. **实时答题。** 根据回答进入追问或下一题。可以提前结束，也可以从历史记录继续未完成的面试。
+4. **查看和导出报告。** 提前结束时，系统可根据已经评估的回答生成阶段性报告。已有报告可以下载为 Markdown，或通过浏览器打印并保存为 PDF。打印窗口被拦截时提供 HTML 下载。
 
-| 层级 | 技术 |
-|---|---|
-| 前端 | React 19 + Vite 6 + TypeScript + lucide-react |
-| 后端 API | FastAPI + REST + WebSocket + CORS middleware |
-| Agent 编排 | LangGraph StateGraph + 条件边 + interrupt + PostgreSQL checkpoint（本地 fallback：MemorySaver） |
-| LLM 接入 | OpenAI-compatible SDK，支持 Chat、Structured Output、Streaming、Vision |
-| 数据建模 | Pydantic v2 + Pydantic Settings |
-| RAG 检索 | ChromaDB + OpenAI-compatible Embedding + BM25 + RRF |
-| RAG 优化 | parent-child chunking、multi-query、metadata rerank、parent hydration、diversify |
-| 长期记忆 | PostgreSQL + pgvector（生产主路径）；SQLite + ChromaDB（本地 fallback） |
-| 运行增强 | Redis rate limit、session cache、report cache、WebSocket presence、answer lock |
-| 简历解析 | pdfplumber + Vision OCR fallback + link extraction + resume-JD matching |
-| 评估测试 | pytest、pytest-asyncio、retrieval golden set、RAGAS、datasets |
-| 部署 | Docker Compose + PostgreSQL/pgvector + Nginx + Redis + FastAPI |
+| 模式 | 面试内容 | 报告侧重点 |
+| --- | --- | --- |
+| 练习模式（`practice`） | 围绕 JD 核心技能出题，可按回答追问。 | 得分、遗漏知识点、参考答案和学习建议。 |
+| 专业面试（`professional`） | 以 JD 为基础，有简历时结合项目经历。一面侧重技术深度，二面侧重技术广度与系统设计。 | 技能表现、优势与改进建议，完整双轮报告还包含轮次评分。 |
 
-## 架构概览
+<details>
+<summary>登录与注册</summary>
 
-```mermaid
-flowchart TD
-    Web["React / Vite Web Client"] --> API["FastAPI REST + WebSocket API"]
-    API --> Security["JWT Auth / CORS / Rate Limit"]
-    Security --> Session["SessionManager"]
-    Session --> Graph["LangGraph Interview Workflow"]
+![登录与注册界面](images/登录注册.png)
 
-    Graph --> JD["JD Analyst"]
-    Graph --> Resume["Resume Analyst"]
-    Graph --> Planner["Question Planner"]
-    Graph --> Interviewer["Interviewer / Answer Assessor"]
-    Graph --> Evaluator["Round Summary / Evaluator"]
+</details>
 
-    Planner --> RAG["RAG Retriever"]
-    Planner --> Memory["Long-term Memory"]
-    Interviewer --> Memory
-    Evaluator --> Memory
+<details>
+<summary>开始面试</summary>
 
-    RAG --> ChromaQ["ChromaDB Question Index"]
-    RAG --> BM25["BM25 Keyword Index"]
-    Graph --> Checkpoint["PostgreSQL LangGraph Checkpoint"]
-    Session --> SessionDB["PostgreSQL Session Store"]
-    Memory --> PGMemory["PostgreSQL + pgvector Memory"]
-    Memory -. local fallback .-> LocalMemory["SQLite + ChromaDB"]
-    Session --> Redis["Redis Runtime Layer"]
-    Graph --> LLM["OpenAI-compatible LLM / Embedding / Vision"]
-```
+![创建面试界面，包含 JD、面试模式、追问上限和简历上传](images/开始面试.png)
 
-### 持久化配置
+</details>
 
-| 运行方式 | LangGraph checkpoint | 业务会话 | 长期记忆 | 题库向量索引 |
-|---|---|---|---|---|
-| 本地 Python | `MemorySaver` | 进程内存 | SQLite + ChromaDB | ChromaDB |
-| Docker / 生产 | PostgreSQL `AsyncPostgresSaver` | PostgreSQL | PostgreSQL + pgvector | ChromaDB |
+<details>
+<summary>历史记录</summary>
 
-这里的 ChromaDB 主要负责题库和知识库的 RAG 向量检索；生产环境的用户长期记忆语义索引已经切换为 PostgreSQL 的 pgvector，不应与题库向量库混淆。
+![历史记录界面，显示会话状态、筛选条件和继续面试入口](images/历史面试.png)
 
-## 面试流程
+</details>
 
-### Practice 模式
+<details>
+<summary>评估报告</summary>
 
-适合快速练习。只需要输入 JD，系统会分析岗位技能、检索题库、生成问题、动态追问，并在最后输出带参考答案和学习建议的练习报告。
+![评估报告界面，包含综合得分、技能评分、优势和导出入口](images/查看报告.png)
 
-```text
-START
-  -> analyze_jd
-  -> plan_questions
-  -> ask_question
-  -> interrupt 等待用户回答
-  -> assess_answer
-  -> 条件路由：追问 / 下一题 / 生成 PracticeReport
-  -> END
-```
+</details>
 
-### Professional 模式
+## 快速启动
 
-适合模拟真实技术面试。输入 JD 并上传简历后，系统会并行分析 JD 和简历，一面围绕项目与技术深度追问，二面根据一面总结扩展到技术广度、系统设计和 AI 应用工程能力。
+### Docker Compose
 
-```text
-START
-  -> parallel_analyze（resume + JD 并行）
-  -> plan_questions_round1
-  -> ask_question / assess_answer 循环
-  -> summarize_round1
-  -> plan_questions_round2
-  -> ask_question / assess_answer 循环
-  -> evaluate_interview
-  -> END
-```
-
-## 功能能力
-
-- 创建练习或专业面试会话。
-- 上传 PDF / PNG / JPG / JPEG 简历并自动解析。
-- 通过 WebSocket 实时接收问题、追问、状态和最终报告。
-- 支持 REST API 调试和非实时客户端调用。
-- 支持提前结束面试并基于已有回答生成阶段性报告。
-- 支持注册/登录、JWT 鉴权、面试会话账号隔离。
-- 支持 Redis 限流，降低公开 demo 被刷接口和 LLM quota 的风险。
-- 支持报告页面展示、技能评分、轮次评分、招聘建议和 Markdown 导出。
-
-## Quick Start
-
-### 方式 A：Docker Compose 一键启动
-
-推荐用于接近生产的本地演示。Compose 会启动 Redis、FastAPI API 和 React/Nginx Web 三个服务。
+Compose 启动 Web（React/Nginx）、API（FastAPI）、PostgreSQL/pgvector 和 Redis 四个服务。
 
 ```bash
-git clone https://github.com/han-dreamer/ai-mock-interview.git
-cd ai-mock-interview
-cp .env.example .env
+git clone https://github.com/yesterre/RoundMentor.git
+cd RoundMentor
 ```
 
-编辑 `.env`，至少填入：
+首次启动前，将根目录的 [.env.example](.env.example) 复制为 `.env`，填写模型配置。使用已有工作目录时，直接编辑现有的 `.env`。
 
-```env
-LLM_API_KEY=your-llm-api-key
-EMBEDDING_API_KEY=your-embedding-api-key
-```
+| 配置 | 用途 |
+| --- | --- |
+| `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` | 出题、追问和评估使用的 OpenAI 兼容接口。 |
+| `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL` | 题库向量化与检索。按模型服务商填写。 |
+| `VISION_API_KEY`、`VISION_BASE_URL`、`VISION_MODEL` | 图片简历和 PDF 的 OCR 回退。未单独配置密钥或地址时，分别沿用 LLM 的对应配置。 |
+| `AUTH_SECRET_KEY`、`POSTGRES_PASSWORD` | JWT 签名密钥和数据库密码。部署前替换模板值，数据库密码使用 URL 安全字符。 |
 
-构建并初始化题库向量库：
+在仓库根目录构建镜像、初始化题库索引并启动服务。初始化会调用配置的 Embedding 接口。
 
 ```bash
 docker compose build
-docker compose run --rm api python -m scripts.init_vector_store --reset
+docker compose run --rm api python -m scripts.init_vector_store
 docker compose up -d
 ```
 
-打开：
+- Web 界面默认在 <http://127.0.0.1>，可通过 `WEB_PORT` 更改端口。
+- 健康检查默认在 <http://127.0.0.1/health>。
+- FastAPI 接口文档默认在 <http://127.0.0.1:8000/docs>，API 宿主端口由 `API_HOST_PORT` 配置。
 
-```text
-http://127.0.0.1
-http://127.0.0.1/health
-http://127.0.0.1:8000/docs
-```
+域名、反向代理与生产配置见 [部署指南](DEPLOYMENT.md)。
 
-### 方式 B：本地开发启动
+### 本地开发
 
-安装后端依赖：
+使用 Python 3.11 和 Node.js 22 可与容器版本保持一致。根目录的 `.env` 沿用上面的模型配置。先在仓库根目录创建虚拟环境。
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-cp .env.example .env
-python -m scripts.init_vector_store --reset
-uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-启动前端：
+在 Windows PowerShell 中运行 `.\.venv\Scripts\Activate.ps1`，在 macOS/Linux 中运行 `source .venv/bin/activate`。激活后安装依赖、初始化题库并启动后端。
+
+```bash
+pip install -r requirements.txt
+python -m scripts.init_vector_store
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+另开终端启动前端。
 
 ```bash
 cd web
-npm install
+npm ci
 npm run dev
 ```
 
-打开：
+打开 <http://127.0.0.1:5173>。前端默认连接 `http://127.0.0.1:8000/api`，需要换地址时可在 `web/.env.local` 中设置 `VITE_API_BASE_URL`。
 
-```text
-http://127.0.0.1:5173
-```
+## 实现概览
 
-### 方式 C：CLI / Gradio 辅助调试
+- **浏览器与 API。** React、TypeScript 和 Vite 提供面试工作台。FastAPI 通过 REST 管理认证、会话及报告，通过 WebSocket 发送完整题目、追问和处理状态。
+- **面试编排。** LangGraph 根据模式组织岗位分析、问题规划、回答评估和报告生成，通过 checkpoint 保存流程状态。
+- **检索与长期记忆。** 题库使用 ChromaDB 向量检索和 BM25，结合 RRF、多查询、元数据重排及父子块检索。长期记忆单独保存用户画像和面试弱项等信息。
+- **运行时增强。** Compose 中的 Redis 提供限流、回答并发锁、在线状态和会话／报告缓存。
 
-CLI：
+| 运行方式 | LangGraph checkpoint | 面试会话 | 长期记忆 | 题库索引 |
+| --- | --- | --- | --- | --- |
+| 本地 Python 默认配置 | `MemorySaver` | 进程内存 | SQLite + ChromaDB | ChromaDB |
+| Docker Compose | PostgreSQL | PostgreSQL | PostgreSQL + pgvector | ChromaDB |
 
-```bash
-python -m scripts.run_interview_cli
-```
+### 常用接口
 
-Gradio 历史演示界面仍保留在 `frontend/`，主要用于内部调试：
+REST 受保护接口使用 `Authorization: Bearer <JWT>`。WebSocket 入口为 `/api/ws/interview/{session_id}`，通过 `token` 查询参数传入当前账号的 JWT。
 
-```bash
-python -m frontend.gradio_app
-```
+| 用途 | 请求 |
+| --- | --- |
+| 注册、登录、获取用户 | `POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me` |
+| 创建面试 | `POST /api/interview/start`（JSON）或 `POST /api/interview/start-with-resume`（multipart） |
+| 查询历史和会话 | `GET /api/interview/sessions`、`GET /api/interview/session/{session_id}` |
+| 查看报告 | `GET /api/interview/report/{session_id}` |
+| 导出报告 | `GET /api/interview/report/{session_id}/export?format=markdown`，或使用 `format=pdf` 获取供浏览器打印的 HTML |
 
-## 环境变量
+完整 REST 参数见运行中的 Swagger UI（`/docs`）。实时消息结构见 [WebSocket 路由](app/api/interview_ws.py)。
 
-项目使用 `.env` 管理配置，完整模板见 [.env.example](.env.example)。
+## 项目导航
 
-核心变量：
+| 目录 | 内容 |
+| --- | --- |
+| [`web/`](web/) | React 前端和 Nginx 配置 |
+| [`app/`](app/) | FastAPI 路由、LangGraph、简历解析、RAG 和会话服务 |
+| [`data/`](data/) | 题库、知识条目、示例 JD 和评估数据 |
+| [`scripts/`](scripts/) | 向量库初始化、检索和生成评估、CLI 调试 |
+| [`tests/`](tests/) | API、会话持久化、简历解析及其他自动化测试 |
+| [`docs/`](docs/) | 架构、RAG、评分及运行设计 |
+| [`images/`](images/) | 项目界面截图 |
 
-```env
-LLM_API_KEY=your-llm-api-key
-LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-LLM_MODEL=qwen3.5-flash
+## 测试与评估
 
-VISION_MODEL=qwen-vl-plus
-
-EMBEDDING_API_KEY=your-embedding-api-key
-EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-EMBEDDING_MODEL=text-embedding-v3
-
-AUTH_SECRET_KEY=change-me-to-a-long-random-secret
-AUTH_TOKEN_EXPIRE_MINUTES=10080
-REDIS_ENABLED=false
-REDIS_URL=redis://localhost:6379/0
-
-VITE_API_BASE_URL=/api
-```
-
-普通本地 Python 运行时 Redis 默认关闭。Docker Compose 会为 API 容器自动设置 `REDIS_ENABLED=true` 和 `REDIS_URL=redis://redis:6379/0`。
-
-## 项目结构
-
-```text
-ai-mock-interview/
-├── app/
-│   ├── agents/              # LangGraph 多 Agent 节点与状态图
-│   ├── api/                 # FastAPI REST / WebSocket 路由
-│   ├── cache/               # Redis 限流、锁、缓存、在线状态
-│   ├── llm/                 # OpenAI-compatible LLM 客户端与 Prompt
-│   ├── memory/              # PostgreSQL + pgvector 长期记忆（本地支持 SQLite + ChromaDB）
-│   ├── models/              # Pydantic 数据模型
-│   ├── rag/                 # RAG chunking、retrieval、rerank、RAGAS helper
-│   ├── resume/              # 简历解析、链接抽取、JD 匹配
-│   ├── services/            # SessionManager 与报告生成
-│   └── utils/               # 文件解析兼容封装
-├── web/                     # React/Vite/TypeScript 前端与 Nginx 配置
-├── frontend/                # Gradio 辅助演示界面
-├── data/
-│   ├── question_bank/       # 结构化面试题库
-│   ├── knowledge/           # RAG 知识条目
-│   ├── sample_jds/          # 示例 JD
-│   └── eval/                # retrieval / RAGAS golden 数据集
-├── docs/                    # 架构、部署、Redis、RAG、评估文档
-├── scripts/                 # 初始化、评估、调试脚本
-├── tests/                   # API、Memory、Redis、Resume 测试
-├── Dockerfile               # FastAPI API 镜像
-├── docker-compose.yml       # PostgreSQL + Redis + API + Web 编排
-└── requirements.txt
-```
-
-## API 概览
-
-REST：
-
-```text
-POST /api/interview/start
-POST /api/interview/start-with-resume
-POST /api/interview/session/{session_id}/resume
-POST /api/interview/session/{session_id}/start
-POST /api/interview/session/{session_id}/answer
-POST /api/interview/session/{session_id}/stop
-GET  /api/interview/session/{session_id}/state
-GET  /api/interview/report/{session_id}
-```
-
-WebSocket：
-
-```text
-ws://localhost:8000/api/ws/interview/{session_id}
-```
-
-客户端消息：
-
-```json
-{"type": "answer", "content": "我的回答..."}
-{"type": "stop"}
-{"type": "ping"}
-```
-
-服务端消息包括 `status`、`question`、`follow_up`、`stream_chunk`、`interview_end`、`report` 和 `error`。
-
-## RAG 与评估
-
-初始化题库向量库：
+安装依赖后，可在仓库根目录运行后端测试和前端构建检查。
 
 ```bash
-python -m scripts.init_vector_store --reset
+python -m pytest
+npm --prefix web run build
 ```
 
-检索评估：
+配置好模型并初始化题库后，可运行检索评估与 RAGAS 生成评估。
 
 ```bash
 python -m scripts.evaluate_retrieval
+python -m scripts.evaluate_ragas --variant full --answer-source generated --metrics core
 ```
 
-RAGAS 评估：
+进一步阅读 [系统架构](docs/architecture.md)、[RAG 检索设计](docs/rag_design.md)、[RAG 评估报告](docs/rag_eval_report.md) 和 [评分标准](docs/scoring_rubric.md)。
 
-```bash
-python -m scripts.evaluate_ragas --variant full --answer-source generated --metrics all
-```
 
-当前 RAG 评估设计详见 [docs/rag_design.md](docs/rag_design.md) 和 [docs/rag_eval_report.md](docs/rag_eval_report.md)。
-
-## 测试
-
-```bash
-pytest
-```
-
-前端构建检查：
-
-```bash
-cd web
-npm run build
-```
-
-## 文档
-
-- [项目展示总结](docs/project_showcase_summary.md)
-- [架构文档](docs/architecture.md)
-- [部署指南](DEPLOYMENT.md)
-- [FastAPI / WebSocket API Contract](docs/fastapi_websocket_contract.md)
-- [Redis 运行时增强设计](docs/redis_design.md)
-- [RAG Design Notes](docs/rag_design.md)
-- [RAG Evaluation Report](docs/rag_eval_report.md)
-- [RAGAS Evaluation Upgrade](docs/ragas_evaluation_upgrade.md)
-- [评分 Rubric](docs/scoring_rubric.md)
-
-## License
-
-MIT
