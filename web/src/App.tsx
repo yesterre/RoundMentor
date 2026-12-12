@@ -115,6 +115,12 @@ type InterviewSocket = {
   lastSequence: number;
 };
 
+type EvaluationWait = {
+  attempts: number;
+  timer?: number;
+  request?: AbortController;
+};
+
 type LiveContext = {
   account: Account;
   interview: LiveInterview;
@@ -123,6 +129,7 @@ type LiveContext = {
   reconnectTimer?: number;
   reconnectAttempts: number;
   snapshotRequest: number;
+  evaluationWait?: EvaluationWait;
   reportTimer?: number;
   reportAttempts: number;
   checkingReport: boolean;
@@ -399,7 +406,8 @@ export function App() {
         }
       }
       for (const item of items) {
-        if (item.status === "completed" && !scope.checks.has(item.session_id)) {
+        const check = scope.checks.get(item.session_id);
+        if (item.status === "completed" && (!check || check.status === "unknown")) {
           scope.queue.add(item.session_id);
         }
       }
@@ -682,6 +690,8 @@ export function App() {
       window.clearTimeout(context.connectTimer);
       window.clearTimeout(context.reconnectTimer);
       window.clearTimeout(context.reportTimer);
+      window.clearTimeout(context.evaluationWait?.timer);
+      context.evaluationWait?.request?.abort();
       markAnswerUncertain(context.interview);
       context.interview.connection = "closed";
       context.interview.sync = "syncing";
@@ -691,7 +701,7 @@ export function App() {
     if (clearView) setLive(null);
   }
 
-  function activateInterview(interview: LiveInterview) {
+  function activateInterview(interview: LiveInterview, verifyEvaluation = false) {
     const account = accountRef.current;
     if (!authToken || account.token !== authToken || currentUser?.id !== interview.userId) return;
     closeSocket();
@@ -707,9 +717,77 @@ export function App() {
     liveSessionsRef.current.set(interview.id, interview);
     liveContextRef.current = context;
     navigateTo("interview");
+    if (verifyEvaluation && interview.finish === "active") {
+      context.evaluationWait = { attempts: 0 };
+      interview.connection = "idle";
+      interview.sync = "syncing";
+      void waitForEvaluation(context);
+      return;
+    }
     publishInterview(context);
     if (interview.finish === "active") connectSocket(context);
     else if (interview.finish !== "ready" && interview.finish !== "no-report") void checkReport(context);
+  }
+
+  async function waitForEvaluation(context: LiveContext, manual = false) {
+    const wait = context.evaluationWait;
+    if (!wait || !isActive(context) || wait.request) return;
+    if (manual) {
+      window.clearTimeout(wait.timer);
+      wait.timer = undefined;
+      wait.attempts = 0;
+    }
+
+    const request = new AbortController();
+    wait.request = request;
+    wait.attempts += 1;
+    const { interview } = context;
+    interview.status = "正在核对会话处理进度。";
+    interview.error = "";
+    publishInterview(context);
+    try {
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(QUERY_TIMEOUT_MS)]);
+      const snapshot = await readOwnedSession(context, signal);
+      if (!isActive(context) || context.evaluationWait !== wait) return;
+      updateConfiguration(interview, snapshot);
+      if (snapshot.status === "evaluating") {
+        const delay = REPORT_DELAYS_MS[wait.attempts - 1];
+        if (delay === undefined) {
+          interview.sync = "blocked";
+          interview.status = "会话仍在处理中，可稍后点击「核对会话」重试。";
+        } else {
+          interview.status = "会话仍在处理中，正在等待状态更新。";
+          wait.timer = window.setTimeout(() => {
+            wait.timer = undefined;
+            void waitForEvaluation(context);
+          }, delay);
+        }
+        publishInterview(context);
+        return;
+      }
+
+      context.evaluationWait = undefined;
+      if (snapshot.status === "failed") {
+        markInterviewFailed(context);
+        publishInterview(context);
+      } else if (snapshot.status === "completed") {
+        interview.endObserved = true;
+        interview.finish = "waiting";
+        interview.status = "面试已结束，正在查询评估报告。";
+        publishInterview(context);
+        void checkReport(context, snapshot);
+      } else {
+        connectSocket(context);
+      }
+    } catch (err) {
+      if (!isActive(context) || context.evaluationWait !== wait) return;
+      interview.sync = "blocked";
+      interview.status = "暂时无法核对会话，可稍后重试。";
+      interview.error = err instanceof Error ? err.message : "无法核对会话。";
+      publishInterview(context);
+    } finally {
+      wait.request = undefined;
+    }
   }
 
   function scheduleReconnect(context: LiveContext) {
@@ -729,7 +807,7 @@ export function App() {
   }
 
   function connectSocket(context: LiveContext) {
-    if (!isActive(context) || context.interview.finish !== "active") return;
+    if (!isActive(context) || context.interview.finish !== "active" || context.evaluationWait) return;
     const interview = context.interview;
     const priorSocket = context.socket?.ws;
     context.socket = null;
@@ -812,9 +890,12 @@ export function App() {
     };
   }
 
-  async function readOwnedSession(context: LiveContext): Promise<InterviewSessionSnapshot> {
+  async function readOwnedSession(
+    context: LiveContext,
+    signal = AbortSignal.timeout(QUERY_TIMEOUT_MS),
+  ): Promise<InterviewSessionSnapshot> {
     const { account, interview } = context;
-    const snapshot = await getInterviewSession(account.token, interview.id, AbortSignal.timeout(QUERY_TIMEOUT_MS));
+    const snapshot = await getInterviewSession(account.token, interview.id, signal);
     if (snapshot.session_id !== interview.id || snapshot.user_id !== interview.userId) {
       throw new ApiError("会话归属无法核实。", 403);
     }
@@ -1081,7 +1162,9 @@ export function App() {
   function checkCurrentInterview() {
     const context = liveContextRef.current;
     if (!context || !isActive(context)) return;
-    if (context.interview.finish === "active") {
+    if (context.evaluationWait) {
+      void waitForEvaluation(context, true);
+    } else if (context.interview.finish === "active") {
       void verifySession(context);
     } else if (!context.checkingReport) {
       context.reportAttempts = 0;
@@ -1187,14 +1270,15 @@ export function App() {
   function resumeHistoricalInterview(item: InterviewSessionSummary) {
     if (!currentUser || viewRef.current !== "history" || !canResumeSession(item.status)) return;
     const previous = liveSessionsRef.current.get(item.session_id);
-    activateInterview(previous ?? createLiveInterview({
+    const interview = previous ?? createLiveInterview({
       id: item.session_id,
       userId: currentUser.id,
       mode: item.mode,
       jd: "",
       title: item.title,
       maxFollowUps: item.max_follow_ups,
-    }));
+    });
+    activateInterview(interview, item.status === "evaluating");
   }
 
   function handleServerMessage(context: LiveContext, socket: InterviewSocket, payload: ServerMessage) {
